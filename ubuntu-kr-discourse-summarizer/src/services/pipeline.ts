@@ -48,17 +48,20 @@ export async function runPipeline(
 		return { success: true, message: "Skipped: excluded category (by slug)" };
 	}
 
-	// Skip admin-only (read_restricted) categories
+	// Skip admin-only (read_restricted) categories.
+	// Fail closed: if we can't confirm the category is publicly readable
+	// (non-OK response or fetch error), treat it as restricted.
 	try {
 		const catRes = await fetch(`${DISCOURSE_BASE_URL}/c/${input.categoryId}/show.json`);
-		if (catRes.ok) {
-			const catData = (await catRes.json()) as { category?: { read_restricted?: boolean } };
-			if (catData.category?.read_restricted) {
-				return { success: true, message: "Skipped: restricted category" };
-			}
+		if (!catRes.ok) {
+			return { success: true, message: `Skipped: category not publicly readable (HTTP ${catRes.status})` };
 		}
-	} catch {
-		// proceed if API fails
+		const catData = (await catRes.json()) as { category?: { read_restricted?: boolean } };
+		if (catData.category?.read_restricted) {
+			return { success: true, message: "Skipped: restricted category" };
+		}
+	} catch (err) {
+		return { success: true, message: `Skipped: category check failed (${err instanceof Error ? err.message : String(err)})` };
 	}
 
 	// Dedup check

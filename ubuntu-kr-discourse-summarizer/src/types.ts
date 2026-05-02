@@ -27,6 +27,7 @@ export interface DiscourseWebhookPayload {
 		tags: string[];
 		category_id: number;
 		category_slug?: string;
+		archetype?: string;
 	};
 }
 

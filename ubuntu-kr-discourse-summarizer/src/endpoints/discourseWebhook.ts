@@ -57,6 +57,11 @@ export async function handleDiscourseWebhook(
 	const payload = JSON.parse(rawBody) as DiscourseWebhookPayload;
 	const topic = payload.topic;
 
+	// Skip DMs (private messages)
+	if (topic.archetype === "private_message") {
+		return c.json({ success: true, message: "Skipped: private message" });
+	}
+
 	c.executionCtx.waitUntil(
 		runPipeline(env, {
 			topicId: topic.id,

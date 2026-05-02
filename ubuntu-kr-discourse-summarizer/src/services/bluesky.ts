@@ -29,12 +29,14 @@ async function createSession(env: Env): Promise<BlueskySession> {
 function buildFacets(text: string) {
 	const facets: Array<{
 		index: { byteStart: number; byteEnd: number };
-		features: Array<{ $type: string; uri: string }>;
+		features: Array<{ $type: string; [key: string]: string }>;
 	}> = [];
 
+	const encoder = new TextEncoder();
+
+	// URL facets
 	const urlRegex = /https?:\/\/[^\s)]+/g;
 	let match: RegExpExecArray | null;
-	const encoder = new TextEncoder();
 
 	while ((match = urlRegex.exec(text)) !== null) {
 		const beforeUrl = text.slice(0, match.index);
@@ -47,6 +49,25 @@ function buildFacets(text: string) {
 				{
 					$type: "app.bsky.richtext.facet#link",
 					uri: match[0],
+				},
+			],
+		});
+	}
+
+	// Hashtag facets
+	const hashtagRegex = /(?<=\s|^)#([^\s#]+)/g;
+
+	while ((match = hashtagRegex.exec(text)) !== null) {
+		const beforeTag = text.slice(0, match.index);
+		const byteStart = encoder.encode(beforeTag).length;
+		const byteEnd = byteStart + encoder.encode(match[0]).length;
+
+		facets.push({
+			index: { byteStart, byteEnd },
+			features: [
+				{
+					$type: "app.bsky.richtext.facet#tag",
+					tag: match[1],
 				},
 			],
 		});
