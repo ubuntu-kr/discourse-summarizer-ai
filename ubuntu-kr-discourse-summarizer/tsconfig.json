@@ -27,5 +27,9 @@
 		]
 	},
 	"exclude": ["node_modules", "dist", "tests"],
-	"include": ["src", "worker-configuration.d.ts"]
+	"include": [
+		"src",
+		"worker-configuration.d.ts",
+		".cloudflare/types"
+	]
 }

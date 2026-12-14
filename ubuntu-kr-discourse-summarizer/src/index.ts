@@ -1,16 +1,17 @@
 import { Hono } from "hono";
 import type { Env } from "./types";
 import { handleDiscourseWebhook } from "./endpoints/discourseWebhook";
-import { handleTestWebhook } from "./endpoints/testWebhook";
+import { handleDiscordInteraction } from "./endpoints/discordInteractions";
 import { handlePostList } from "./endpoints/postList";
+import { autoPublishExpiredPendingPosts } from "./services/pipeline";
 
 const app = new Hono<{ Bindings: Env }>();
 
 // Webhook endpoint for Discourse
 app.post("/webhook/discourse/viral", handleDiscourseWebhook);
 
-// Test endpoint — send a fake webhook without signature validation
-// app.post("/webhook/discourse/viral/test", handleTestWebhook);
+// Discord Interactions endpoint (approval buttons & modals)
+app.post("/interactions/discord", handleDiscordInteraction);
 
 // Post history API
 app.get("/api/posts/viral", handlePostList);
@@ -18,4 +19,17 @@ app.get("/api/posts/viral", handlePostList);
 // Health check
 app.get("/", (c) => c.json({ status: "ok", service: "ubuntu-kr-discourse-summarizer" }));
 
-export default app;
+export default {
+	fetch: app.fetch,
+	async scheduled(
+		_controller: ScheduledController,
+		env: Env,
+		ctx: ExecutionContext,
+	): Promise<void> {
+		ctx.waitUntil(
+			autoPublishExpiredPendingPosts(env).catch((err) =>
+				console.error("Scheduled auto-publish error:", err),
+			),
+		);
+	},
+};

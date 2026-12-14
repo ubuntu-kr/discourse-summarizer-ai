@@ -57,21 +57,29 @@ export async function handleDiscourseWebhook(
 	const payload = JSON.parse(rawBody) as DiscourseWebhookPayload;
 	const topic = payload.topic;
 
-	// Skip DMs (private messages)
-	if (topic.archetype === "private_message") {
-		return c.json({ success: true, message: "Skipped: private message" });
+	// Skip DMs / non-regular topics and unlisted topics
+	if (topic.archetype && topic.archetype !== "regular") {
+		return c.json({ success: true, message: `Skipped: non-regular archetype (${topic.archetype})` });
+	}
+	if (topic.visible === false) {
+		return c.json({ success: true, message: "Skipped: unlisted topic" });
 	}
 
 	c.executionCtx.waitUntil(
-		runPipeline(env, {
-			topicId: topic.id,
-			topicTitle: topic.title,
-			topicSlug: topic.slug,
-			topicContent: topic.cooked || topic.excerpt || topic.title,
-			categoryId: topic.category_id,
-			categorySlug: topic.category_slug,
-			postsCount: topic.posts_count,
-		}, false).catch((err) => console.error("Pipeline error:", err)),
+		runPipeline(
+			env,
+			{
+				topicId: topic.id,
+				topicTitle: topic.title,
+				topicSlug: topic.slug,
+				topicContent: topic.cooked || topic.excerpt || "",
+				categoryId: topic.category_id,
+				categorySlug: topic.category_slug,
+				tags: topic.tags,
+				postsCount: topic.posts_count,
+			},
+			false,
+		).catch((err) => console.error("Pipeline error:", err)),
 	);
 
 	return c.json({ success: true, message: "Accepted" }, 202);

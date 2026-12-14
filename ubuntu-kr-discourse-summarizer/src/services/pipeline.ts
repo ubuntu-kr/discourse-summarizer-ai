@@ -1,20 +1,36 @@
-import type { Env, PlatformResult } from "../types";
+import type { Env, PlatformResult, PostRecord, PostStatus, PostType } from "../types";
 import { EXCLUDED_CATEGORY_IDS, EXCLUDED_CATEGORY_SLUGS } from "../types";
-import { summarize } from "./summarizer";
+import {
+	DISCOURSE_BASE_URL,
+	fetchPublicCategory,
+	fetchPublicTopic,
+} from "./discourse";
+import {
+	buildSnsPostText,
+	fitTextForTwitter,
+	summarizeAndClassify,
+} from "./summarizer";
 import { postToTwitter } from "./twitter";
 import { postToMastodon } from "./mastodon";
 import { postToBluesky } from "./bluesky";
-import { notifyDiscord } from "./discord";
-
-const DISCOURSE_BASE_URL = "https://discourse.ubuntu-kr.org";
+import {
+	buildPublishedMessagePayload,
+	buildRejectedMessagePayload,
+	buildReviewMessagePayload,
+	editChannelMessage,
+	sendReviewToDiscord,
+} from "./discord";
 
 export interface PipelineInput {
 	topicId: number;
 	topicTitle: string;
 	topicSlug: string;
-	topicContent: string;
+	topicContent?: string;
 	categoryId: number;
 	categorySlug?: string;
+	categoryName?: string;
+	tags?: string[];
+	authorName?: string;
 	postsCount?: number;
 }
 
@@ -22,10 +38,77 @@ export interface PipelineResult {
 	success: boolean;
 	message?: string;
 	title?: string;
+	postType?: PostType;
+	shouldPost?: boolean;
+	skipReason?: string | null;
 	summary?: string;
 	postText?: string;
-	platforms?: Array<{ platform: string; success: boolean; url?: string; error?: string }>;
+	status?: PostStatus;
+	discordMode?: "bot" | "webhook" | "none";
 	mode?: string;
+}
+
+export async function publishToPlatforms(
+	env: Env,
+	postText: string,
+	testMode: boolean,
+): Promise<PlatformResult[]> {
+	if (testMode) {
+		return [
+			{ platform: "twitter", success: false, error: "테스트 모드 — 발송 안 함" },
+			{ platform: "mastodon", success: false, error: "테스트 모드 — 발송 안 함" },
+			{ platform: "bluesky", success: false, error: "테스트 모드 — 발송 안 함" },
+		];
+	}
+
+	const hasTwitter = Boolean(
+		env.TWITTER_API_KEY &&
+			env.TWITTER_API_SECRET &&
+			env.TWITTER_ACCESS_TOKEN &&
+			env.TWITTER_ACCESS_SECRET,
+	);
+	const hasMastodon = Boolean(env.MASTODON_INSTANCE_URL && env.MASTODON_ACCESS_TOKEN);
+	const hasBluesky = Boolean(env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD);
+
+	const platformPromises: Promise<PlatformResult>[] = [];
+	if (hasTwitter) platformPromises.push(postToTwitter(env, fitTextForTwitter(postText)));
+	if (hasMastodon) platformPromises.push(postToMastodon(env, postText));
+	if (hasBluesky) platformPromises.push(postToBluesky(env, postText));
+
+	const settled = await Promise.allSettled(platformPromises);
+	const postedResults = settled.map((r): PlatformResult =>
+		r.status === "fulfilled"
+			? r.value
+			: {
+					platform: "unknown",
+					success: false,
+					error: r.reason instanceof Error ? r.reason.message : String(r.reason),
+				},
+	);
+
+	return [
+		hasTwitter
+			? postedResults.find((r) => r.platform === "twitter") ?? {
+					platform: "twitter",
+					success: false,
+					error: "발송 결과 없음",
+				}
+			: { platform: "twitter", success: false, error: "발송 안 함 (env 없음)" },
+		hasMastodon
+			? postedResults.find((r) => r.platform === "mastodon") ?? {
+					platform: "mastodon",
+					success: false,
+					error: "발송 결과 없음",
+				}
+			: { platform: "mastodon", success: false, error: "발송 안 함 (env 없음)" },
+		hasBluesky
+			? postedResults.find((r) => r.platform === "bluesky") ?? {
+					platform: "bluesky",
+					success: false,
+					error: "발송 결과 없음",
+				}
+			: { platform: "bluesky", success: false, error: "발송 안 함 (env 없음)" },
+	];
 }
 
 export async function runPipeline(
@@ -33,14 +116,12 @@ export async function runPipeline(
 	input: PipelineInput,
 	testMode: boolean,
 ): Promise<PipelineResult> {
-	const topicUrl = `${DISCOURSE_BASE_URL}/t/${input.topicSlug}/${input.topicId}`;
-
 	// Skip replies (only process the first post in a topic)
 	if (input.postsCount !== undefined && input.postsCount > 1) {
 		return { success: true, message: "Skipped: reply, not a new topic" };
 	}
 
-	// Skip excluded categories
+	// Skip excluded categories by webhook metadata
 	if (EXCLUDED_CATEGORY_IDS.includes(input.categoryId)) {
 		return { success: true, message: "Skipped: excluded category (by ID)" };
 	}
@@ -48,21 +129,47 @@ export async function runPipeline(
 		return { success: true, message: "Skipped: excluded category (by slug)" };
 	}
 
-	// Skip admin-only (read_restricted) categories.
-	// Fail closed: if we can't confirm the category is publicly readable
-	// (non-OK response or fetch error), treat it as restricted.
-	try {
-		const catRes = await fetch(`${DISCOURSE_BASE_URL}/c/${input.categoryId}/show.json`);
-		if (!catRes.ok) {
-			return { success: true, message: `Skipped: category not publicly readable (HTTP ${catRes.status})` };
+	// Check category visibility & get human-readable category name (fail closed in live mode)
+	let categoryName = input.categoryName || "";
+	if (!testMode || input.categoryId > 0) {
+		const catCheck = await fetchPublicCategory(input.categoryId);
+		if (!catCheck.ok) {
+			return { success: true, message: `Skipped: ${catCheck.reason}` };
 		}
-		const catData = (await catRes.json()) as { category?: { read_restricted?: boolean } };
-		if (catData.category?.read_restricted) {
-			return { success: true, message: "Skipped: restricted category" };
+		categoryName = catCheck.category.name || categoryName;
+		if (
+			EXCLUDED_CATEGORY_IDS.includes(catCheck.category.id) ||
+			EXCLUDED_CATEGORY_SLUGS.includes(catCheck.category.slug)
+		) {
+			return { success: true, message: "Skipped: excluded category (verified)" };
 		}
-	} catch (err) {
-		return { success: true, message: `Skipped: category check failed (${err instanceof Error ? err.message : String(err)})` };
 	}
+
+	// Fetch actual topic body from Discourse public JSON API.
+	// Discourse's `topic_created` webhook omits `cooked` HTML, so fetching `/t/{id}.json`
+	// gives the AI the full first post content, tags, and author (and also verifies public access).
+	let topicTitle = input.topicTitle;
+	let topicSlug = input.topicSlug;
+	let topicContent = input.topicContent || "";
+	let tags = input.tags ?? [];
+	let authorName = input.authorName;
+
+	if (!testMode || !topicContent) {
+		const topicFetch = await fetchPublicTopic(input.topicId);
+		if (!topicFetch.ok) {
+			if (!testMode) {
+				return { success: true, message: `Skipped: ${topicFetch.reason}` };
+			}
+		} else {
+			topicTitle = topicFetch.topic.title || topicTitle;
+			topicSlug = topicFetch.topic.slug || topicSlug;
+			topicContent = topicFetch.topic.cooked || topicContent;
+			if (topicFetch.topic.tags.length > 0) tags = topicFetch.topic.tags;
+			authorName = topicFetch.topic.authorName || authorName;
+		}
+	}
+
+	const topicUrl = `${DISCOURSE_BASE_URL}/t/${topicSlug}/${input.topicId}`;
 
 	// Dedup check
 	const existing = await env.DB.prepare("SELECT id FROM posts WHERE topic_id = ?")
@@ -72,88 +179,68 @@ export async function runPipeline(
 		return { success: true, message: "Already processed" };
 	}
 
-	// AI summarization
-	const summary = await summarize(env, input.topicTitle, input.topicContent);
+	// AI classification & summarization
+	const aiResult = await summarizeAndClassify(env, {
+		title: topicTitle,
+		rawContent: topicContent || topicTitle,
+		categoryName,
+		tags,
+		authorName,
+	});
 
-	// Build post text: title line + summary + URL
-	const titleLine = `[새 포럼 게시물] ${input.topicTitle}`;
-	const urlLength = topicUrl.length;
-	const titleLength = titleLine.length;
-	// 280 - titleLine - 2 newlines between title/summary - 2 newlines before URL - URL
-	const maxSummaryLength = 280 - titleLength - 2 - 2 - urlLength;
-	let finalSummary = summary;
-	if (finalSummary.length > maxSummaryLength) {
-		const cut = finalSummary.slice(0, maxSummaryLength - 3);
-		const lastSpace = cut.lastIndexOf(" ");
-		finalSummary = (lastSpace > 50 ? cut.slice(0, lastSpace) : cut) + "...";
-	}
-	const postText = `${titleLine}\n\n${finalSummary}\n\n${topicUrl}`;
+	// Assemble clean SNS post text
+	const postText = buildSnsPostText({
+		postType: aiResult.postType,
+		title: topicTitle,
+		summary: aiResult.summary,
+		extraHashtag: aiResult.extraHashtag,
+		topicUrl,
+	});
 
-	// Platform posting
-	let allResults: PlatformResult[];
+	const initialStatus: PostStatus = aiResult.shouldPost ? "pending" : "skipped";
 
-	if (testMode) {
-		allResults = [
-			{ platform: "twitter", success: false, error: "테스트 모드 — 발송 안 함" },
-			{ platform: "mastodon", success: false, error: "테스트 모드 — 발송 안 함" },
-			{ platform: "bluesky", success: false, error: "테스트 모드 — 발송 안 함" },
-		];
-	} else {
-		const hasTwitter = env.TWITTER_API_KEY && env.TWITTER_API_SECRET && env.TWITTER_ACCESS_TOKEN && env.TWITTER_ACCESS_SECRET;
-		const hasMastodon = env.MASTODON_INSTANCE_URL && env.MASTODON_ACCESS_TOKEN;
-		const hasBluesky = env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD;
-
-		const platformPromises: Promise<PlatformResult>[] = [];
-		if (hasTwitter) platformPromises.push(postToTwitter(env, postText));
-		if (hasMastodon) platformPromises.push(postToMastodon(env, postText));
-		if (hasBluesky) platformPromises.push(postToBluesky(env, postText));
-
-		const settled = await Promise.allSettled(platformPromises);
-		const postedResults = settled.map((r): PlatformResult =>
-			r.status === "fulfilled"
-				? r.value
-				: { platform: "unknown", success: false, error: r.reason instanceof Error ? r.reason.message : String(r.reason) },
-		);
-
-		allResults = [
-			hasTwitter ? postedResults.find((r) => r.platform === "twitter")! : { platform: "twitter", success: false, error: "발송 안 함 (env 없음)" },
-			hasMastodon ? postedResults.find((r) => r.platform === "mastodon")! : { platform: "mastodon", success: false, error: "발송 안 함 (env 없음)" },
-			hasBluesky ? postedResults.find((r) => r.platform === "bluesky")! : { platform: "bluesky", success: false, error: "발송 안 함 (env 없음)" },
-		];
-	}
-
-	// Collect errors
-	const errors = allResults
-		.filter((r) => !r.success)
-		.map((r) => ({ platform: r.platform, error: r.error }));
-
-	// Save to D1
-	const twitterUrl = allResults.find((r) => r.platform === "twitter")?.url || null;
-	const mastodonUrl = allResults.find((r) => r.platform === "mastodon")?.url || null;
-	const blueskyUrl = allResults.find((r) => r.platform === "bluesky")?.url || null;
-
+	// Save draft to D1 (SNS publishing happens only after Discord approval)
 	await env.DB.prepare(
-		`INSERT INTO posts (topic_id, topic_title, topic_url, summary, twitter_url, mastodon_url, bluesky_url, discord_notified, errors)
-		 VALUES (?, ?, ?, ?, ?, ?, ?, 0, ?)`,
+		`INSERT INTO posts (
+			topic_id, topic_title, topic_url, summary,
+			status, post_type, skip_reason, post_text, category_name,
+			discord_notified
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
 	)
 		.bind(
 			input.topicId,
-			input.topicTitle,
+			topicTitle,
 			topicUrl,
-			summary,
-			twitterUrl,
-			mastodonUrl,
-			blueskyUrl,
-			errors.length > 0 ? JSON.stringify(errors) : null,
+			aiResult.summary,
+			initialStatus,
+			aiResult.postType,
+			aiResult.skipReason,
+			postText,
+			categoryName || null,
 		)
 		.run();
 
-	// Discord notification
-	const discordTitle = testMode ? `[TEST] ${input.topicTitle}` : input.topicTitle;
+	// Send draft to Discord for human-in-the-loop approval
+	let discordMode: "bot" | "webhook" | "none" = "none";
 	try {
-		await notifyDiscord(env, summary, topicUrl, discordTitle, allResults);
-		await env.DB.prepare("UPDATE posts SET discord_notified = 1 WHERE topic_id = ?")
-			.bind(input.topicId)
+		const reviewPayload = buildReviewMessagePayload({
+			topicId: input.topicId,
+			topicTitle,
+			topicUrl,
+			postType: aiResult.postType,
+			shouldPost: aiResult.shouldPost,
+			skipReason: aiResult.skipReason,
+			postText,
+			categoryName: categoryName || null,
+			testMode,
+		});
+		const sent = await sendReviewToDiscord(env, reviewPayload);
+		discordMode = sent.mode;
+
+		await env.DB.prepare(
+			"UPDATE posts SET discord_notified = 1, discord_message_id = ? WHERE topic_id = ?",
+		)
+			.bind(sent.messageId, input.topicId)
 			.run();
 	} catch (err) {
 		console.error("Discord notification failed:", err);
@@ -161,15 +248,260 @@ export async function runPipeline(
 
 	return {
 		success: true,
-		title: input.topicTitle,
-		summary,
+		title: topicTitle,
+		postType: aiResult.postType,
+		shouldPost: aiResult.shouldPost,
+		skipReason: aiResult.skipReason,
+		summary: aiResult.summary,
 		postText,
+		status: initialStatus,
+		discordMode,
 		mode: testMode ? "test" : "live",
-		platforms: allResults.map((r) => ({
-			platform: r.platform,
-			success: r.success,
-			url: r.url,
-			error: r.error,
-		})),
 	};
+}
+
+/**
+ * Re-fetch the Discourse topic and regenerate a fresh AI draft when an admin clicks "다시 생성".
+ */
+export async function regenerateDraft(
+	env: Env,
+	post: PostRecord,
+	customPrompt?: string,
+): Promise<{
+	topicTitle: string;
+	postType: PostType;
+	shouldPost: boolean;
+	skipReason: string | null;
+	summary: string;
+	postText: string;
+	categoryName: string | null;
+}> {
+	let topicTitle = post.topic_title;
+	let rawContent = post.summary;
+	let tags: string[] = [];
+	let authorName: string | undefined;
+	let categoryName = post.category_name;
+
+	const topicFetch = await fetchPublicTopic(post.topic_id);
+	if (topicFetch.ok && topicFetch.topic) {
+		topicTitle = topicFetch.topic.title || topicTitle;
+		rawContent = topicFetch.topic.cooked || rawContent;
+		tags = topicFetch.topic.tags;
+		authorName = topicFetch.topic.authorName;
+
+		if (!categoryName && topicFetch.topic.categoryId > 0) {
+			const catCheck = await fetchPublicCategory(topicFetch.topic.categoryId);
+			if (catCheck.ok && catCheck.category) {
+				categoryName = catCheck.category.name;
+			}
+		}
+	}
+
+	const aiResult = await summarizeAndClassify(
+		env,
+		{
+			title: topicTitle,
+			rawContent,
+			categoryName: categoryName ?? undefined,
+			tags,
+			authorName,
+			customPrompt,
+			previousSummary: post.summary,
+		},
+		{ temperature: customPrompt ? 0.5 : 0.75 },
+	);
+
+	const postText = buildSnsPostText({
+		postType: aiResult.postType,
+		title: topicTitle,
+		summary: aiResult.summary,
+		extraHashtag: aiResult.extraHashtag,
+		topicUrl: post.topic_url,
+	});
+
+	// If admin explicitly requested regeneration with a custom prompt, keep it ready for approval
+	const shouldPost = customPrompt ? true : aiResult.shouldPost;
+	const nextStatus: PostStatus = shouldPost ? "pending" : "skipped";
+
+	await env.DB.prepare(
+		`UPDATE posts
+		 SET topic_title = ?,
+		     summary = ?,
+		     post_type = ?,
+		     skip_reason = ?,
+		     post_text = ?,
+		     category_name = ?,
+		     status = ?
+		 WHERE topic_id = ? AND status != 'published'`,
+	)
+		.bind(
+			topicTitle,
+			aiResult.summary,
+			aiResult.postType,
+			shouldPost ? null : aiResult.skipReason,
+			postText,
+			categoryName,
+			nextStatus,
+			post.topic_id,
+		)
+		.run();
+
+	return {
+		topicTitle,
+		postType: aiResult.postType,
+		shouldPost,
+		skipReason: shouldPost ? null : aiResult.skipReason,
+		summary: aiResult.summary,
+		postText,
+		categoryName,
+	};
+}
+
+/**
+ * Cron job (every 3 hours): auto-publish pending drafts that have received
+ * no approve/reject/skip action in Discord for 6+ hours.
+ * Re-verifies public visibility on Discourse right before publishing.
+ */
+export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
+	checked: number;
+	published: number;
+	cancelled: number;
+}> {
+	const rows = await env.DB.prepare(
+		`SELECT * FROM posts
+		 WHERE status = 'pending'
+		   AND created_at <= datetime('now', '-6 hours')
+		 ORDER BY created_at ASC
+		 LIMIT 20`,
+	).all<PostRecord>();
+
+	const pendingPosts = rows.results ?? [];
+	let published = 0;
+	let cancelled = 0;
+
+	for (const post of pendingPosts) {
+		try {
+			// Re-verify the topic & category are still completely public and not excluded
+			const topicCheck = await fetchPublicTopic(post.topic_id);
+			let stillPublic = false;
+			let cancelReason = "";
+
+			if (!topicCheck.ok || !topicCheck.topic) {
+				cancelReason = topicCheck.reason || "게시글 비공개/삭제됨";
+			} else if (EXCLUDED_CATEGORY_IDS.includes(topicCheck.topic.categoryId)) {
+				cancelReason = "제외 카테고리로 이동됨";
+			} else {
+				const catCheck = await fetchPublicCategory(topicCheck.topic.categoryId);
+				if (!catCheck.ok || !catCheck.category) {
+					cancelReason = catCheck.reason || "카테고리 비공개";
+				} else if (
+					EXCLUDED_CATEGORY_IDS.includes(catCheck.category.id) ||
+					EXCLUDED_CATEGORY_SLUGS.includes(catCheck.category.slug)
+				) {
+					cancelReason = "제외 카테고리로 이동됨";
+				} else {
+					stillPublic = true;
+				}
+			}
+
+			if (!stillPublic) {
+				const reviewerLabel = `자동 취소 (${cancelReason})`;
+				const cancelLock = await env.DB.prepare(
+					`UPDATE posts
+					 SET status = 'rejected', reviewed_by = ?
+					 WHERE topic_id = ? AND status = 'pending'`,
+				)
+					.bind(reviewerLabel, post.topic_id)
+					.run();
+
+				if ((cancelLock.meta?.changes ?? 0) === 1) {
+					cancelled++;
+					if (post.discord_message_id) {
+						await editChannelMessage(
+							env,
+							post.discord_message_id,
+							buildRejectedMessagePayload({
+								topicId: post.topic_id,
+								topicTitle: post.topic_title,
+								topicUrl: post.topic_url,
+								summary: post.summary,
+								reviewedBy: reviewerLabel,
+							}),
+						);
+					}
+				}
+				continue;
+			}
+
+			// Atomic lock to avoid double-publishing if an admin clicked approve simultaneously
+			const autoReviewer = "자동 발행 (6시간 미응답)";
+			const lockResult = await env.DB.prepare(
+				`UPDATE posts
+				 SET status = 'published', reviewed_by = ?
+				 WHERE topic_id = ? AND status = 'pending'`,
+			)
+				.bind(autoReviewer, post.topic_id)
+				.run();
+
+			if ((lockResult.meta?.changes ?? 0) === 0) {
+				continue;
+			}
+
+			const textToPublish =
+				post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`;
+			const results = await publishToPlatforms(env, textToPublish, false);
+
+			const errors = results
+				.filter((r) => !r.success)
+				.map((r) => ({ platform: r.platform, error: r.error }));
+
+			const twitterUrl = results.find((r) => r.platform === "twitter")?.url || null;
+			const mastodonUrl = results.find((r) => r.platform === "mastodon")?.url || null;
+			const blueskyUrl = results.find((r) => r.platform === "bluesky")?.url || null;
+
+			await env.DB.prepare(
+				`UPDATE posts
+				 SET twitter_url = ?,
+				     mastodon_url = ?,
+				     bluesky_url = ?,
+				     errors = ?,
+				     published_at = datetime('now')
+				 WHERE topic_id = ?`,
+			)
+				.bind(
+					twitterUrl,
+					mastodonUrl,
+					blueskyUrl,
+					errors.length > 0 ? JSON.stringify(errors) : null,
+					post.topic_id,
+				)
+				.run();
+
+			const publishedPayload = buildPublishedMessagePayload({
+				topicTitle: post.topic_title,
+				topicUrl: post.topic_url,
+				postText: textToPublish,
+				postType: (post.post_type ?? "discussion") as PostType,
+				results,
+				reviewedBy: autoReviewer,
+			});
+
+			let updatedDiscord = false;
+			if (post.discord_message_id) {
+				updatedDiscord = await editChannelMessage(env, post.discord_message_id, publishedPayload);
+			}
+			if (!updatedDiscord) {
+				await sendReviewToDiscord(env, publishedPayload);
+			}
+
+			published++;
+		} catch (err) {
+			console.error(`Cron auto-publish failed for topic #${post.topic_id}:`, err);
+		}
+	}
+
+	console.log(
+		`Cron auto-publish complete: checked=${pendingPosts.length}, published=${published}, cancelled=${cancelled}`,
+	);
+	return { checked: pendingPosts.length, published, cancelled };
 }

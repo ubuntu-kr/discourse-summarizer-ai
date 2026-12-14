@@ -16,6 +16,12 @@
 	"ai": {
 		"binding": "AI"
 	},
+	"vars": {
+		"AI_MODEL": "@cf/google/gemma-4-26b-a4b-it"
+	},
+	"triggers": {
+		"crons": ["0 */3 * * *"]
+	},
 	"d1_databases": [
 		{
 			"binding": "DB",

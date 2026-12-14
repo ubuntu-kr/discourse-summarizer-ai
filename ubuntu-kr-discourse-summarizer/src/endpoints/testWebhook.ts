@@ -1,23 +1,16 @@
 import type { Context } from "hono";
 import type { Env } from "../types";
 import { runPipeline } from "../services/pipeline";
-
-const DISCOURSE_BASE_URL = "https://discourse.ubuntu-kr.org";
+import { fetchPublicTopic } from "../services/discourse";
 
 /**
- * Test endpoint — same pipeline as the real webhook but:
- * - No signature validation
- * - SNS posting skipped (Discord only)
- * - Can fetch topic content from Discourse by topic_id
+ * Test endpoint — runs the full AI classification + Discord approval draft pipeline
+ * without signature validation and without actually posting to live SNS when approved.
  *
  * Usage:
  *   curl -X POST https://<worker>/webhook/discourse/viral/test \
  *     -H "Content-Type: application/json" \
  *     -d '{"topic_id": 123}'
- *
- *   curl -X POST https://<worker>/webhook/discourse/viral/test \
- *     -H "Content-Type: application/json" \
- *     -d '{"topic_id": 1, "title": "테스트 제목", "content": "테스트 내용"}'
  */
 export async function handleTestWebhook(
 	c: Context<{ Bindings: Env }>,
@@ -26,43 +19,45 @@ export async function handleTestWebhook(
 		topic_id: number;
 		title?: string;
 		content?: string;
+		category_id?: number;
+		category_name?: string;
 	}>();
 
 	let title = body.title || "";
 	let content = body.content || "";
 	let slug = "test";
-	let categoryId = 0;
+	let categoryId = body.category_id ?? 0;
+	let tags: string[] = [];
+	let authorName: string | undefined;
 
-	// If no title/content provided, fetch from Discourse
 	if (!title || !content) {
-		try {
-			const res = await fetch(`${DISCOURSE_BASE_URL}/t/${body.topic_id}.json`);
-			if (!res.ok) {
-				return c.json({ success: false, error: `Failed to fetch topic: HTTP ${res.status}` }, 400);
-			}
-			const topicData = (await res.json()) as {
-				title: string;
-				slug: string;
-				category_id: number;
-				post_stream: { posts: Array<{ cooked: string }> };
-			};
-			title = title || topicData.title;
-			content = content || topicData.post_stream.posts[0]?.cooked || "";
-			slug = topicData.slug;
-			categoryId = topicData.category_id;
-		} catch (err) {
-			return c.json({ success: false, error: `Failed to fetch topic: ${err}` }, 400);
+		const topicFetch = await fetchPublicTopic(body.topic_id);
+		if (!topicFetch.ok) {
+			return c.json({ success: false, error: `Failed to fetch topic: ${topicFetch.reason}` }, 400);
 		}
+		title = title || topicFetch.topic.title;
+		content = content || topicFetch.topic.cooked;
+		slug = topicFetch.topic.slug;
+		categoryId = categoryId || topicFetch.topic.categoryId;
+		tags = topicFetch.topic.tags;
+		authorName = topicFetch.topic.authorName;
 	}
 
 	c.executionCtx.waitUntil(
-		runPipeline(c.env, {
-			topicId: body.topic_id,
-			topicTitle: title,
-			topicSlug: slug,
-			topicContent: content,
-			categoryId,
-		}, true).catch((err) => console.error("Pipeline error:", err)),
+		runPipeline(
+			c.env,
+			{
+				topicId: body.topic_id,
+				topicTitle: title,
+				topicSlug: slug,
+				topicContent: content,
+				categoryId,
+				categoryName: body.category_name,
+				tags,
+				authorName,
+			},
+			true,
+		).catch((err) => console.error("Pipeline error:", err)),
 	);
 
 	return c.json({ success: true, message: "Accepted (test mode)" }, 202);
