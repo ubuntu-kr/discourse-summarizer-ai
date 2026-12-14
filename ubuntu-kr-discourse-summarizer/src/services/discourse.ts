@@ -169,6 +169,8 @@ export async function fetchPublicTopic(
 					cooked?: string;
 					username?: string;
 					name?: string;
+					hidden?: boolean;
+					deleted_at?: string | null;
 				}>;
 			};
 		};
@@ -184,6 +186,15 @@ export async function fetchPublicTopic(
 		}
 
 		const firstPost = data.post_stream?.posts?.[0];
+		if (!firstPost) {
+			return { ok: false, reason: "first post missing" };
+		}
+		if (firstPost.hidden) {
+			return { ok: false, reason: "first post is hidden" };
+		}
+		if (firstPost.deleted_at) {
+			return { ok: false, reason: "first post is deleted" };
+		}
 		const tags = (data.tags ?? [])
 			.map((t) => (typeof t === "string" ? t : t?.name ?? ""))
 			.filter(Boolean);

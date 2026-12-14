@@ -48,6 +48,43 @@ export interface PipelineResult {
 	mode?: string;
 }
 
+export interface PublishabilityCheck {
+	ok: boolean;
+	reason?: string;
+}
+
+/**
+ * Re-verify right before publishing that the topic still exists on Discourse,
+ * is publicly readable (not 403/404, deleted, unlisted, or DM), and is not in an excluded category.
+ * Fail-closed on any network or API error.
+ */
+export async function verifyTopicStillPublishable(
+	topicId: number,
+): Promise<PublishabilityCheck> {
+	const topicCheck = await fetchPublicTopic(topicId);
+	if (!topicCheck.ok || !topicCheck.topic) {
+		return { ok: false, reason: topicCheck.reason || "게시글이 삭제되었거나 비공개 상태입니다" };
+	}
+
+	if (EXCLUDED_CATEGORY_IDS.includes(topicCheck.topic.categoryId)) {
+		return { ok: false, reason: "제외 카테고리(구인/구직/홍보 등)로 이동되었습니다" };
+	}
+
+	const catCheck = await fetchPublicCategory(topicCheck.topic.categoryId);
+	if (!catCheck.ok || !catCheck.category) {
+		return { ok: false, reason: catCheck.reason || "카테고리가 비공개 상태입니다" };
+	}
+
+	if (
+		EXCLUDED_CATEGORY_IDS.includes(catCheck.category.id) ||
+		EXCLUDED_CATEGORY_SLUGS.includes(catCheck.category.slug)
+	) {
+		return { ok: false, reason: "제외 카테고리(구인/구직/홍보 등)로 이동되었습니다" };
+	}
+
+	return { ok: true };
+}
+
 export async function publishToPlatforms(
 	env: Env,
 	postText: string,
@@ -382,36 +419,21 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 	for (const post of pendingPosts) {
 		try {
 			// Re-verify the topic & category are still completely public and not excluded
-			const topicCheck = await fetchPublicTopic(post.topic_id);
-			let stillPublic = false;
-			let cancelReason = "";
+			const verify = await verifyTopicStillPublishable(post.topic_id);
 
-			if (!topicCheck.ok || !topicCheck.topic) {
-				cancelReason = topicCheck.reason || "게시글 비공개/삭제됨";
-			} else if (EXCLUDED_CATEGORY_IDS.includes(topicCheck.topic.categoryId)) {
-				cancelReason = "제외 카테고리로 이동됨";
-			} else {
-				const catCheck = await fetchPublicCategory(topicCheck.topic.categoryId);
-				if (!catCheck.ok || !catCheck.category) {
-					cancelReason = catCheck.reason || "카테고리 비공개";
-				} else if (
-					EXCLUDED_CATEGORY_IDS.includes(catCheck.category.id) ||
-					EXCLUDED_CATEGORY_SLUGS.includes(catCheck.category.slug)
-				) {
-					cancelReason = "제외 카테고리로 이동됨";
-				} else {
-					stillPublic = true;
-				}
-			}
-
-			if (!stillPublic) {
+			if (!verify.ok) {
+				const cancelReason = verify.reason || "게시글 검증 실패";
 				const reviewerLabel = `자동 취소 (${cancelReason})`;
 				const cancelLock = await env.DB.prepare(
 					`UPDATE posts
-					 SET status = 'rejected', reviewed_by = ?
+					 SET status = 'rejected', reviewed_by = ?, errors = ?
 					 WHERE topic_id = ? AND status = 'pending'`,
 				)
-					.bind(reviewerLabel, post.topic_id)
+					.bind(
+						reviewerLabel,
+						JSON.stringify([{ platform: "discourse", error: cancelReason }]),
+						post.topic_id,
+					)
 					.run();
 
 				if ((cancelLock.meta?.changes ?? 0) === 1) {

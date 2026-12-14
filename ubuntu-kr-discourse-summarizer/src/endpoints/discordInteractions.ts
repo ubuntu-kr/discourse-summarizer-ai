@@ -6,7 +6,11 @@ import {
 	buildReviewMessagePayload,
 	editInteractionOriginalMessage,
 } from "../services/discord";
-import { publishToPlatforms, regenerateDraft } from "../services/pipeline";
+import {
+	publishToPlatforms,
+	regenerateDraft,
+	verifyTopicStillPublishable,
+} from "../services/pipeline";
 
 interface DiscordUser {
 	id: string;
@@ -121,6 +125,42 @@ async function approveAndPublishBackground(
 	testMode: boolean,
 ): Promise<void> {
 	const appId = env.DISCORD_APPLICATION_ID || interaction.application_id;
+
+	// Re-verify topic still exists, is publicly readable, and is not in an excluded category
+	if (!testMode) {
+		const verify = await verifyTopicStillPublishable(post.topic_id);
+		if (!verify.ok) {
+			const reason = verify.reason || "게시글 검증 실패";
+			const blockedBy = `${reviewedBy} → 발행 차단 (${reason})`;
+
+			await env.DB.prepare(
+				`UPDATE posts
+				 SET status = 'rejected',
+				     reviewed_by = ?,
+				     errors = ?
+				 WHERE topic_id = ?`,
+			)
+				.bind(
+					blockedBy,
+					JSON.stringify([{ platform: "discourse", error: reason }]),
+					post.topic_id,
+				)
+				.run();
+
+			const blockedPayload = buildRejectedMessagePayload({
+				topicId: post.topic_id,
+				topicTitle: post.topic_title,
+				topicUrl: post.topic_url,
+				summary: `발행 직전 Discourse 재검증에 실패해 SNS 발송을 중단했습니다.\n사유: ${reason}`,
+				reviewedBy: blockedBy,
+				testMode,
+			});
+
+			await editInteractionOriginalMessage(appId, interaction.token, blockedPayload);
+			return;
+		}
+	}
+
 	const results = await publishToPlatforms(env, postTextToPublish, testMode);
 
 	const errors = results
@@ -257,7 +297,7 @@ export async function handleDiscordInteraction(
 				categoryName: post.category_name,
 				testMode,
 				disabled: true,
-				statusNote: `⏳ ${reviewer}님이 승인했습니다. SNS에 발행 중...`,
+				statusNote: `⏳ ${reviewer}님이 승인했습니다. 게시글 상태 재검증 후 SNS에 발행 중...`,
 			});
 
 			return c.json({ type: 7, data: loadingPayload });
@@ -490,7 +530,7 @@ export async function handleDiscordInteraction(
 			categoryName: post.category_name,
 			testMode,
 			disabled: true,
-			statusNote: `⏳ ${reviewer}님이 수정한 내용으로 SNS에 발행 중...`,
+			statusNote: `⏳ ${reviewer}님이 수정한 내용으로 게시글 상태 재검증 후 SNS에 발행 중...`,
 		});
 
 		return c.json({ type: 7, data: loadingPayload });
