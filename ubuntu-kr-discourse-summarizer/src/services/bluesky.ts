@@ -15,6 +15,7 @@ async function createSession(env: Env): Promise<BlueskySession> {
 				identifier: env.BLUESKY_HANDLE,
 				password: env.BLUESKY_APP_PASSWORD,
 			}),
+			signal: AbortSignal.timeout(10000),
 		},
 	);
 
@@ -76,9 +77,16 @@ function buildFacets(text: string) {
 	return facets;
 }
 
+export interface BlueskyLinkCard {
+	uri: string;
+	title: string;
+	description: string;
+}
+
 export async function postToBluesky(
 	env: Env,
 	text: string,
+	linkCard?: BlueskyLinkCard,
 ): Promise<PlatformResult> {
 	try {
 		const session = await createSession(env);
@@ -87,10 +95,21 @@ export async function postToBluesky(
 		const record: Record<string, unknown> = {
 			$type: "app.bsky.feed.post",
 			text,
+			langs: ["ko"],
 			createdAt: new Date().toISOString(),
 		};
 		if (facets.length > 0) {
 			record.facets = facets;
+		}
+		if (linkCard?.uri) {
+			record.embed = {
+				$type: "app.bsky.embed.external",
+				external: {
+					uri: linkCard.uri,
+					title: linkCard.title.slice(0, 300),
+					description: linkCard.description.slice(0, 300),
+				},
+			};
 		}
 
 		const response = await fetch(
@@ -106,6 +125,7 @@ export async function postToBluesky(
 					collection: "app.bsky.feed.post",
 					record,
 				}),
+				signal: AbortSignal.timeout(10000),
 			},
 		);
 

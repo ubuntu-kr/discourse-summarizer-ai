@@ -5,6 +5,7 @@ export const DEFAULT_AI_MODEL = "@cf/google/gemma-4-26b-a4b-it";
 export interface Env {
 	DB: D1Database;
 	AI: Ai;
+	JOB_QUEUE: Queue<QueueJobMessage>;
 	AI_MODEL?: string;
 	DISCOURSE_WEBHOOK_SECRET: string;
 	TWITTER_API_KEY?: string;
@@ -63,6 +64,44 @@ export type PostStatus =
 	| "published"
 	| "rejected";
 
+export interface PipelineInput {
+	topicId: number;
+	topicTitle: string;
+	topicSlug: string;
+	topicContent?: string;
+	categoryId: number;
+	categorySlug?: string;
+	categoryName?: string;
+	tags?: string[];
+	authorName?: string;
+	postsCount?: number;
+}
+
+export type QueueJobMessage =
+	| {
+			type: "process_topic";
+			input: PipelineInput;
+			testMode: boolean;
+	  }
+	| {
+			type: "regenerate_draft";
+			topicId: number;
+			customPrompt?: string;
+			reviewer: string;
+			applicationId: string;
+			interactionToken: string;
+			testMode: boolean;
+	  }
+	| {
+			type: "approve_publish";
+			topicId: number;
+			postText: string;
+			reviewedBy: string;
+			applicationId: string;
+			interactionToken: string;
+			testMode: boolean;
+	  };
+
 export interface PostRecord {
 	id: number;
 	topic_id: number;
@@ -82,6 +121,7 @@ export interface PostRecord {
 	bluesky_url: string | null;
 	discord_notified: number;
 	created_at: string;
+	updated_at: string | null;
 	errors: string | null;
 }
 
@@ -111,5 +151,6 @@ export const PostSchema = z.object({
 	bluesky_url: z.string().nullable(),
 	discord_notified: z.number(),
 	created_at: z.string(),
+	updated_at: z.string().nullable(),
 	errors: z.string().nullable(),
 });

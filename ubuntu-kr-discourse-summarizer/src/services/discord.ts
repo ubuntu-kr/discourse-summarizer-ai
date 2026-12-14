@@ -1,5 +1,5 @@
 import type { Env, PlatformResult, PostType } from "../types";
-import { POST_TYPE_LABEL } from "./summarizer";
+import { countGraphemes, getTwitterWeightedLength, POST_TYPE_LABEL } from "./summarizer";
 
 const DISCORD_API_BASE = "https://discord.com/api/v10";
 
@@ -52,7 +52,7 @@ function makeCustomId(action: string, topicId: number, testMode?: boolean): stri
 function quotePreview(text: string): string {
 	return text
 		.split("\n")
-		.map((line) => `> ${line}`)
+		.map((line) => (line.trim() === "" ? "> \u200B" : `> ${line}`))
 		.join("\n");
 }
 
@@ -77,10 +77,17 @@ export function buildReviewMessagePayload(params: ReviewMessageParams): DiscordM
 		descriptionParts.push(`\n*${params.statusNote}*`);
 	}
 
+	const graphemes = countGraphemes(params.postText);
+	const twitterWeight = getTwitterWeightedLength(params.postText);
+	const lengthInfo =
+		twitterWeight > 280
+			? `${graphemes}/300자 (X: ${twitterWeight}/280, 자동 축약)`
+			: `${graphemes}/300자`;
+
 	const fields: Array<{ name: string; value: string; inline?: boolean }> = [
 		{ name: "분류", value: POST_TYPE_LABEL[params.postType] ?? params.postType, inline: true },
 		{ name: "카테고리", value: params.categoryName || "-", inline: true },
-		{ name: "글자 수", value: `${params.postText.length}자 / 300자`, inline: true },
+		{ name: "글자 수", value: lengthInfo, inline: true },
 	];
 
 	const buttons: DiscordButton[] = [
@@ -239,6 +246,7 @@ export async function sendReviewToDiscord(
 					"Content-Type": "application/json",
 				},
 				body: JSON.stringify(payload),
+				signal: AbortSignal.timeout(8000),
 			},
 		);
 
@@ -265,6 +273,7 @@ export async function sendReviewToDiscord(
 			method: "POST",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(webhookPayload),
+			signal: AbortSignal.timeout(8000),
 		});
 
 		if (!res.ok) {
@@ -299,6 +308,7 @@ export async function editChannelMessage(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify(payload),
+			signal: AbortSignal.timeout(8000),
 		},
 	);
 
@@ -318,18 +328,22 @@ export async function editInteractionOriginalMessage(
 	applicationId: string,
 	interactionToken: string,
 	payload: DiscordMessagePayload,
-): Promise<void> {
+): Promise<boolean> {
 	const res = await fetch(
 		`${DISCORD_API_BASE}/webhooks/${applicationId}/${interactionToken}/messages/@original`,
 		{
 			method: "PATCH",
 			headers: { "Content-Type": "application/json" },
 			body: JSON.stringify(payload),
+			signal: AbortSignal.timeout(8000),
 		},
 	);
 
 	if (!res.ok) {
 		const errBody = await res.text();
 		console.error(`Failed to edit Discord interaction message: HTTP ${res.status}: ${errBody}`);
+		return false;
 	}
+
+	return true;
 }

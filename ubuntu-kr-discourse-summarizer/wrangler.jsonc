@@ -22,6 +22,22 @@
 	"triggers": {
 		"crons": ["0 */3 * * *"]
 	},
+	"queues": {
+		"producers": [
+			{
+				"binding": "JOB_QUEUE",
+				"queue": "ubuntu-kr-discourse-summarizer-jobs"
+			}
+		],
+		"consumers": [
+			{
+				"queue": "ubuntu-kr-discourse-summarizer-jobs",
+				"max_batch_size": 1,
+				"max_batch_timeout": 0,
+				"max_retries": 2
+			}
+		]
+	},
 	"d1_databases": [
 		{
 			"binding": "DB",

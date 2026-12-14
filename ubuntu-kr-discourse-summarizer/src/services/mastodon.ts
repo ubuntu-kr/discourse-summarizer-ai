@@ -16,7 +16,9 @@ export async function postToMastodon(
 			body: JSON.stringify({
 				status: text,
 				visibility: "public",
+				language: "ko",
 			}),
+			signal: AbortSignal.timeout(10000),
 		});
 
 		if (!response.ok) {

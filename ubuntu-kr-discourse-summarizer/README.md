@@ -24,13 +24,21 @@ Ubuntu Korea Discourse 포럼의 새 게시글을 Cloudflare Workers AI(`@cf/goo
 
 ## 배포 및 설정
 
-### 1. D1 마이그레이션 적용
+### 1. Cloudflare Queue 생성 (최초 1회)
+
+AI 추론(thinking 모드) 및 SNS 발행을 `waitUntil()` 30초 제한 없이 비동기로 안정 처리하기 위해 Queue를 사용합니다.
+
+```bash
+npx wrangler queues create ubuntu-kr-discourse-summarizer-jobs
+```
+
+### 2. D1 마이그레이션 적용
 
 ```bash
 npx wrangler d1 migrations apply ubuntu-kr-discourse-summarizer --remote
 ```
 
-### 2. Discord Bot & Interactions 설정 (승인 버튼 활성화)
+### 3. Discord Bot & Interactions 설정 (승인 버튼 활성화)
 
 1. [Discord Developer Portal](https://discord.com/developers/applications)에서 앱 생성 (또는 기존 앱 사용)
 2. **Bot** 탭에서 Bot Token 발급 후 운영진 승인 채널에 봇 초대 (권한: `View Channels`, `Send Messages`, `Embed Links`)

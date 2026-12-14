@@ -1,6 +1,5 @@
 import type { Context } from "hono";
 import type { Env, DiscourseWebhookPayload } from "../types";
-import { runPipeline } from "../services/pipeline";
 
 async function verifySignature(
 	secret: string,
@@ -65,22 +64,20 @@ export async function handleDiscourseWebhook(
 		return c.json({ success: true, message: "Skipped: unlisted topic" });
 	}
 
-	c.executionCtx.waitUntil(
-		runPipeline(
-			env,
-			{
-				topicId: topic.id,
-				topicTitle: topic.title,
-				topicSlug: topic.slug,
-				topicContent: topic.cooked || topic.excerpt || "",
-				categoryId: topic.category_id,
-				categorySlug: topic.category_slug,
-				tags: topic.tags,
-				postsCount: topic.posts_count,
-			},
-			false,
-		).catch((err) => console.error("Pipeline error:", err)),
-	);
+	await env.JOB_QUEUE.send({
+		type: "process_topic",
+		input: {
+			topicId: topic.id,
+			topicTitle: topic.title,
+			topicSlug: topic.slug,
+			topicContent: topic.cooked || topic.excerpt || "",
+			categoryId: topic.category_id,
+			categorySlug: topic.category_slug,
+			tags: topic.tags,
+			postsCount: topic.posts_count,
+		},
+		testMode: false,
+	});
 
-	return c.json({ success: true, message: "Accepted" }, 202);
+	return c.json({ success: true, message: "Queued" }, 202);
 }

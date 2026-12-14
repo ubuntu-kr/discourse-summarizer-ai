@@ -1,16 +1,9 @@
 import type { Context } from "hono";
 import type { Env, PostRecord, PostType } from "../types";
 import {
-	buildPublishedMessagePayload,
 	buildRejectedMessagePayload,
 	buildReviewMessagePayload,
-	editInteractionOriginalMessage,
 } from "../services/discord";
-import {
-	publishToPlatforms,
-	regenerateDraft,
-	verifyTopicStillPublishable,
-} from "../services/pipeline";
 
 interface DiscordUser {
 	id: string;
@@ -116,96 +109,6 @@ async function getPostByTopicId(env: Env, topicId: number): Promise<PostRecord |
 		.first<PostRecord>();
 }
 
-async function approveAndPublishBackground(
-	env: Env,
-	interaction: DiscordInteraction,
-	post: PostRecord,
-	postTextToPublish: string,
-	reviewedBy: string,
-	testMode: boolean,
-): Promise<void> {
-	const appId = env.DISCORD_APPLICATION_ID || interaction.application_id;
-
-	// Re-verify topic still exists, is publicly readable, and is not in an excluded category
-	if (!testMode) {
-		const verify = await verifyTopicStillPublishable(post.topic_id);
-		if (!verify.ok) {
-			const reason = verify.reason || "게시글 검증 실패";
-			const blockedBy = `${reviewedBy} → 발행 차단 (${reason})`;
-
-			await env.DB.prepare(
-				`UPDATE posts
-				 SET status = 'rejected',
-				     reviewed_by = ?,
-				     errors = ?
-				 WHERE topic_id = ?`,
-			)
-				.bind(
-					blockedBy,
-					JSON.stringify([{ platform: "discourse", error: reason }]),
-					post.topic_id,
-				)
-				.run();
-
-			const blockedPayload = buildRejectedMessagePayload({
-				topicId: post.topic_id,
-				topicTitle: post.topic_title,
-				topicUrl: post.topic_url,
-				summary: `발행 직전 Discourse 재검증에 실패해 SNS 발송을 중단했습니다.\n사유: ${reason}`,
-				reviewedBy: blockedBy,
-				testMode,
-			});
-
-			await editInteractionOriginalMessage(appId, interaction.token, blockedPayload);
-			return;
-		}
-	}
-
-	const results = await publishToPlatforms(env, postTextToPublish, testMode);
-
-	const errors = results
-		.filter((r) => !r.success)
-		.map((r) => ({ platform: r.platform, error: r.error }));
-
-	const twitterUrl = results.find((r) => r.platform === "twitter")?.url || null;
-	const mastodonUrl = results.find((r) => r.platform === "mastodon")?.url || null;
-	const blueskyUrl = results.find((r) => r.platform === "bluesky")?.url || null;
-
-	await env.DB.prepare(
-		`UPDATE posts
-		 SET post_text = ?,
-		     twitter_url = ?,
-		     mastodon_url = ?,
-		     bluesky_url = ?,
-		     errors = ?,
-		     reviewed_by = ?,
-		     published_at = datetime('now')
-		 WHERE topic_id = ?`,
-	)
-		.bind(
-			postTextToPublish,
-			twitterUrl,
-			mastodonUrl,
-			blueskyUrl,
-			errors.length > 0 ? JSON.stringify(errors) : null,
-			reviewedBy,
-			post.topic_id,
-		)
-		.run();
-
-	const payload = buildPublishedMessagePayload({
-		topicTitle: post.topic_title,
-		topicUrl: post.topic_url,
-		postText: postTextToPublish,
-		postType: (post.post_type ?? "discussion") as PostType,
-		results,
-		reviewedBy,
-		testMode,
-	});
-
-	await editInteractionOriginalMessage(appId, interaction.token, payload);
-}
-
 export async function handleDiscordInteraction(
 	c: Context<{ Bindings: Env }>,
 ): Promise<Response> {
@@ -250,6 +153,7 @@ export async function handleDiscordInteraction(
 
 	const { action, topicId, testMode } = parsed;
 	const reviewer = getReviewerLabel(interaction);
+	const appId = env.DISCORD_APPLICATION_ID || interaction.application_id;
 	const post = await getPostByTopicId(env, topicId);
 
 	if (!post) {
@@ -262,7 +166,9 @@ export async function handleDiscordInteraction(
 			// Atomic lock: transition to 'published' only if not already published
 			const lockResult = await env.DB.prepare(
 				`UPDATE posts
-				 SET status = 'published', reviewed_by = ?
+				 SET status = 'published',
+				     reviewed_by = ?,
+				     updated_at = datetime('now')
 				 WHERE topic_id = ? AND status != 'published'`,
 			)
 				.bind(reviewer, topicId)
@@ -272,20 +178,31 @@ export async function handleDiscordInteraction(
 				return ephemeralReply("이미 SNS에 발행된 게시글입니다.");
 			}
 
-			const textToPublish = post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`;
+			const textToPublish =
+				post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`;
 
-			c.executionCtx.waitUntil(
-				approveAndPublishBackground(
-					env,
-					interaction,
-					post,
-					textToPublish,
-					reviewer,
+			try {
+				await env.JOB_QUEUE.send({
+					type: "approve_publish",
+					topicId: post.topic_id,
+					postText: textToPublish,
+					reviewedBy: reviewer,
+					applicationId: appId,
+					interactionToken: interaction.token,
 					testMode,
-				).catch((err) => console.error("Approve publish error:", err)),
-			);
+				});
+			} catch (err) {
+				await env.DB.prepare(
+					`UPDATE posts
+					 SET status = 'pending', reviewed_by = NULL, updated_at = datetime('now')
+					 WHERE topic_id = ?`,
+				)
+					.bind(topicId)
+					.run();
+				console.error("Failed to enqueue approve_publish:", err);
+				return ephemeralReply("작업 큐 등록에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+			}
 
-			// Immediately update message to "발행 중..." with disabled buttons
 			const loadingPayload = buildReviewMessagePayload({
 				topicId: post.topic_id,
 				topicTitle: post.topic_title,
@@ -308,7 +225,9 @@ export async function handleDiscordInteraction(
 				return ephemeralReply("이미 SNS에 발행된 게시글입니다.");
 			}
 
-			const currentText = (post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`).slice(0, 300);
+			const currentText = (
+				post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`
+			).slice(0, 300);
 
 			return c.json({
 				type: 9, // MODAL
@@ -375,7 +294,11 @@ export async function handleDiscordInteraction(
 			}
 
 			await env.DB.prepare(
-				"UPDATE posts SET status = 'rejected', reviewed_by = ? WHERE topic_id = ?",
+				`UPDATE posts
+				 SET status = 'rejected',
+				     reviewed_by = ?,
+				     updated_at = datetime('now')
+				 WHERE topic_id = ?`,
 			)
 				.bind(reviewer, topicId)
 				.run();
@@ -398,7 +321,11 @@ export async function handleDiscordInteraction(
 			}
 
 			await env.DB.prepare(
-				"UPDATE posts SET status = 'pending', reviewed_by = NULL WHERE topic_id = ?",
+				`UPDATE posts
+				 SET status = 'pending',
+				     reviewed_by = NULL,
+				     updated_at = datetime('now')
+				 WHERE topic_id = ?`,
 			)
 				.bind(topicId)
 				.run();
@@ -428,48 +355,22 @@ export async function handleDiscordInteraction(
 
 		const customPrompt =
 			interaction.data?.components?.[0]?.components?.[0]?.value?.trim() || undefined;
-		const appId = env.DISCORD_APPLICATION_ID || interaction.application_id;
 		const currentText = post.post_text || post.summary;
 
-		c.executionCtx.waitUntil(
-			(async () => {
-				try {
-					const refreshed = await regenerateDraft(env, post, customPrompt);
-					const promptNote = customPrompt
-						? `🔄 ${reviewer}님 요청으로 재생성 (프롬프트: "${customPrompt.slice(0, 80)}${customPrompt.length > 80 ? "..." : ""}")`
-						: `🔄 ${reviewer}님의 요청으로 초안을 새로 작성했습니다.`;
-
-					const payload = buildReviewMessagePayload({
-						topicId: post.topic_id,
-						topicTitle: refreshed.topicTitle,
-						topicUrl: post.topic_url,
-						postType: refreshed.postType,
-						shouldPost: refreshed.shouldPost,
-						skipReason: refreshed.skipReason,
-						postText: refreshed.postText,
-						categoryName: refreshed.categoryName,
-						testMode,
-						statusNote: promptNote,
-					});
-					await editInteractionOriginalMessage(appId, interaction.token, payload);
-				} catch (err) {
-					console.error("Regenerate error:", err);
-					const fallback = buildReviewMessagePayload({
-						topicId: post.topic_id,
-						topicTitle: post.topic_title,
-						topicUrl: post.topic_url,
-						postType: (post.post_type ?? "discussion") as PostType,
-						shouldPost: post.status !== "skipped",
-						skipReason: post.skip_reason,
-						postText: currentText,
-						categoryName: post.category_name,
-						testMode,
-						statusNote: `⚠️ 재생성에 실패했습니다: ${err instanceof Error ? err.message : String(err)}`,
-					});
-					await editInteractionOriginalMessage(appId, interaction.token, fallback);
-				}
-			})(),
-		);
+		try {
+			await env.JOB_QUEUE.send({
+				type: "regenerate_draft",
+				topicId: post.topic_id,
+				customPrompt,
+				reviewer,
+				applicationId: appId,
+				interactionToken: interaction.token,
+				testMode,
+			});
+		} catch (err) {
+			console.error("Failed to enqueue regenerate_draft:", err);
+			return ephemeralReply("재생성 작업 큐 등록에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+		}
 
 		const loadingPayload = buildReviewMessagePayload({
 			topicId: post.topic_id,
@@ -498,7 +399,9 @@ export async function handleDiscordInteraction(
 
 		const lockResult = await env.DB.prepare(
 			`UPDATE posts
-			 SET status = 'published', reviewed_by = ?
+			 SET status = 'published',
+			     reviewed_by = ?,
+			     updated_at = datetime('now')
 			 WHERE topic_id = ? AND status != 'published'`,
 		)
 			.bind(reviewer, topicId)
@@ -508,16 +411,27 @@ export async function handleDiscordInteraction(
 			return ephemeralReply("이미 SNS에 발행된 게시글입니다.");
 		}
 
-		c.executionCtx.waitUntil(
-			approveAndPublishBackground(
-				env,
-				interaction,
-				post,
-				editedText,
-				`${reviewer} (수정)`,
+		try {
+			await env.JOB_QUEUE.send({
+				type: "approve_publish",
+				topicId: post.topic_id,
+				postText: editedText,
+				reviewedBy: `${reviewer} (수정)`,
+				applicationId: appId,
+				interactionToken: interaction.token,
 				testMode,
-			).catch((err) => console.error("Edit publish error:", err)),
-		);
+			});
+		} catch (err) {
+			await env.DB.prepare(
+				`UPDATE posts
+				 SET status = 'pending', reviewed_by = NULL, updated_at = datetime('now')
+				 WHERE topic_id = ?`,
+			)
+				.bind(topicId)
+				.run();
+			console.error("Failed to enqueue edit_submit publish:", err);
+			return ephemeralReply("발행 작업 큐 등록에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+		}
 
 		const loadingPayload = buildReviewMessagePayload({
 			topicId: post.topic_id,

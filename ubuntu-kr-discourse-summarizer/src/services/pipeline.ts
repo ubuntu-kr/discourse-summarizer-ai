@@ -1,4 +1,11 @@
-import type { Env, PlatformResult, PostRecord, PostStatus, PostType } from "../types";
+import type {
+	Env,
+	PipelineInput,
+	PlatformResult,
+	PostRecord,
+	PostStatus,
+	PostType,
+} from "../types";
 import { EXCLUDED_CATEGORY_IDS, EXCLUDED_CATEGORY_SLUGS } from "../types";
 import {
 	DISCOURSE_BASE_URL,
@@ -12,7 +19,7 @@ import {
 } from "./summarizer";
 import { postToTwitter } from "./twitter";
 import { postToMastodon } from "./mastodon";
-import { postToBluesky } from "./bluesky";
+import { postToBluesky, type BlueskyLinkCard } from "./bluesky";
 import {
 	buildPublishedMessagePayload,
 	buildRejectedMessagePayload,
@@ -21,18 +28,7 @@ import {
 	sendReviewToDiscord,
 } from "./discord";
 
-export interface PipelineInput {
-	topicId: number;
-	topicTitle: string;
-	topicSlug: string;
-	topicContent?: string;
-	categoryId: number;
-	categorySlug?: string;
-	categoryName?: string;
-	tags?: string[];
-	authorName?: string;
-	postsCount?: number;
-}
+export type { PipelineInput };
 
 export interface PipelineResult {
 	success: boolean;
@@ -89,6 +85,7 @@ export async function publishToPlatforms(
 	env: Env,
 	postText: string,
 	testMode: boolean,
+	linkCard?: BlueskyLinkCard,
 ): Promise<PlatformResult[]> {
 	if (testMode) {
 		return [
@@ -110,7 +107,7 @@ export async function publishToPlatforms(
 	const platformPromises: Promise<PlatformResult>[] = [];
 	if (hasTwitter) platformPromises.push(postToTwitter(env, fitTextForTwitter(postText)));
 	if (hasMastodon) platformPromises.push(postToMastodon(env, postText));
-	if (hasBluesky) platformPromises.push(postToBluesky(env, postText));
+	if (hasBluesky) platformPromises.push(postToBluesky(env, postText, linkCard));
 
 	const settled = await Promise.allSettled(platformPromises);
 	const postedResults = settled.map((r): PlatformResult =>
@@ -241,8 +238,8 @@ export async function runPipeline(
 		`INSERT INTO posts (
 			topic_id, topic_title, topic_url, summary,
 			status, post_type, skip_reason, post_text, category_name,
-			discord_notified
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0)`,
+			discord_notified, updated_at
+		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now'))`,
 	)
 		.bind(
 			input.topicId,
@@ -368,7 +365,8 @@ export async function regenerateDraft(
 		     skip_reason = ?,
 		     post_text = ?,
 		     category_name = ?,
-		     status = ?
+		     status = ?,
+		     updated_at = datetime('now')
 		 WHERE topic_id = ? AND status != 'published'`,
 	)
 		.bind(
@@ -403,12 +401,63 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 	checked: number;
 	published: number;
 	cancelled: number;
+	recovered: number;
 }> {
+	// First, recover any posts stuck in 'published' without published_at (crashed mid-publish >10m ago)
+	const stuckRows = await env.DB.prepare(
+		`SELECT * FROM posts
+		 WHERE status = 'published'
+		   AND published_at IS NULL
+		   AND COALESCE(updated_at, created_at) <= datetime('now', '-10 minutes')
+		 LIMIT 20`,
+	).all<PostRecord>();
+
+	let recovered = 0;
+	for (const stuck of stuckRows.results ?? []) {
+		try {
+			const res = await env.DB.prepare(
+				`UPDATE posts
+				 SET status = 'pending',
+				     reviewed_by = NULL,
+				     updated_at = datetime('now')
+				 WHERE topic_id = ? AND status = 'published' AND published_at IS NULL`,
+			)
+				.bind(stuck.topic_id)
+				.run();
+
+			if ((res.meta?.changes ?? 0) === 1) {
+				recovered++;
+				if (stuck.discord_message_id) {
+					const postText =
+						stuck.post_text || `${stuck.topic_title}\n\n${stuck.summary}\n\n${stuck.topic_url}`;
+					await editChannelMessage(
+						env,
+						stuck.discord_message_id,
+						buildReviewMessagePayload({
+							topicId: stuck.topic_id,
+							topicTitle: stuck.topic_title,
+							topicUrl: stuck.topic_url,
+							postType: (stuck.post_type ?? "discussion") as PostType,
+							shouldPost: true,
+							skipReason: null,
+							postText,
+							categoryName: stuck.category_name,
+							disabled: false,
+							statusNote: "🛠️ 이전 발행 처리가 중단되어 검토 상태로 자동 복구했습니다.",
+						}),
+					);
+				}
+			}
+		} catch (err) {
+			console.error(`Failed to recover stuck post #${stuck.topic_id}:`, err);
+		}
+	}
+
 	const rows = await env.DB.prepare(
 		`SELECT * FROM posts
 		 WHERE status = 'pending'
-		   AND created_at <= datetime('now', '-6 hours')
-		 ORDER BY created_at ASC
+		   AND COALESCE(updated_at, created_at) <= datetime('now', '-6 hours')
+		 ORDER BY COALESCE(updated_at, created_at) ASC
 		 LIMIT 20`,
 	).all<PostRecord>();
 
@@ -426,7 +475,10 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 				const reviewerLabel = `자동 취소 (${cancelReason})`;
 				const cancelLock = await env.DB.prepare(
 					`UPDATE posts
-					 SET status = 'rejected', reviewed_by = ?, errors = ?
+					 SET status = 'rejected',
+					     reviewed_by = ?,
+					     errors = ?,
+					     updated_at = datetime('now')
 					 WHERE topic_id = ? AND status = 'pending'`,
 				)
 					.bind(
@@ -459,7 +511,9 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 			const autoReviewer = "자동 발행 (6시간 미응답)";
 			const lockResult = await env.DB.prepare(
 				`UPDATE posts
-				 SET status = 'published', reviewed_by = ?
+				 SET status = 'published',
+				     reviewed_by = ?,
+				     updated_at = datetime('now')
 				 WHERE topic_id = ? AND status = 'pending'`,
 			)
 				.bind(autoReviewer, post.topic_id)
@@ -471,7 +525,11 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 
 			const textToPublish =
 				post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`;
-			const results = await publishToPlatforms(env, textToPublish, false);
+			const results = await publishToPlatforms(env, textToPublish, false, {
+				uri: post.topic_url,
+				title: post.topic_title,
+				description: post.summary,
+			});
 
 			const errors = results
 				.filter((r) => !r.success)
@@ -487,7 +545,8 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 				     mastodon_url = ?,
 				     bluesky_url = ?,
 				     errors = ?,
-				     published_at = datetime('now')
+				     published_at = datetime('now'),
+				     updated_at = datetime('now')
 				 WHERE topic_id = ?`,
 			)
 				.bind(
@@ -523,7 +582,7 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 	}
 
 	console.log(
-		`Cron auto-publish complete: checked=${pendingPosts.length}, published=${published}, cancelled=${cancelled}`,
+		`Cron auto-publish complete: checked=${pendingPosts.length}, published=${published}, cancelled=${cancelled}, recovered=${recovered}`,
 	);
-	return { checked: pendingPosts.length, published, cancelled };
+	return { checked: pendingPosts.length, published, cancelled, recovered };
 }

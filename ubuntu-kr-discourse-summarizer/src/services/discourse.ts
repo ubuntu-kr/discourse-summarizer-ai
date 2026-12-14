@@ -99,6 +99,7 @@ export async function fetchPublicCategory(
 	try {
 		const res = await fetch(`${DISCOURSE_BASE_URL}/c/${categoryId}/show.json`, {
 			headers: { Accept: "application/json" },
+			signal: AbortSignal.timeout(8000),
 		});
 		if (!res.ok) {
 			return {
@@ -147,6 +148,7 @@ export async function fetchPublicTopic(
 	try {
 		const res = await fetch(`${DISCOURSE_BASE_URL}/t/${topicId}.json`, {
 			headers: { Accept: "application/json" },
+			signal: AbortSignal.timeout(8000),
 		});
 		if (!res.ok) {
 			return {

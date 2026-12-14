@@ -78,6 +78,7 @@ export async function postToTwitter(
 				"Content-Type": "application/json",
 			},
 			body: JSON.stringify({ text }),
+			signal: AbortSignal.timeout(10000),
 		});
 
 		if (!response.ok) {

@@ -20,14 +20,7 @@ export interface SummarizationResult {
 	extraHashtag: string | null;
 }
 
-const POST_TYPE_PREFIX: Record<PostType, string> = {
-	showcase: "✨ [프로젝트 공유]",
-	guide: "📘 [가이드·팁]",
-	news: "📢 [소식]",
-	discussion: "💬 [토론]",
-	question: "🙋 [질문]",
-	skip: "📝 [포럼 글]",
-};
+export const AI_DISCLOSURE = "※ AI가 요약한 게시글입니다.";
 
 export const POST_TYPE_LABEL: Record<PostType, string> = {
 	showcase: "✨ 프로젝트 공유",
@@ -62,20 +55,23 @@ const SYSTEM_PROMPT = `당신은 우분투 한국 커뮤니티(Ubuntu Korea Comm
 - "skip": 단순 인사, 테스트 글, 광고/구인/홍보, 본문 내용이 거의 없는 글 → should_post: false
 
 [summary 작성 규칙 — 매우 중요]
-1. SNS 글 상단에 게시글 제목이 이미 별도로 표시됩니다. 제목을 그대로 반복하지 말고, 반드시 **본문에 담긴 구체적인 핵심 내용**(주요 기능, 해결 방법, 핵심 차이점, 질문 배경 등)을 1~2문장으로 전달하세요.
-2. 말투는 반드시 **담백하고 친절한 해요체**로 통일하세요. (예: "~공개되었어요.", "~정리해 주셨어요.", "~기다리고 있어요.")
-   - 반말("~알고 싶어?", "~모르겠어?") 금지
-   - 반말과 존댓말 혼용 금지
+1. SNS 글 상단에 게시글 제목이 이미 별도로 표시됩니다. 제목을 그대로 반복하지 말고, 반드시 **본문에 담긴 구체적인 핵심 내용**을 전달하세요.
+2. **구체성 유지**: 본문에 모델명, 버전, 패키지명, 명령어, 에러 원인 등 구체적인 정보가 있으면 "특정 버전", "다양한 방법", "여러 설정"처럼 뭉뚱그리지 말고 실제 명칭·버전을 그대로 적으세요. (예: "특정 버전의 OEM 드라이버" ✗ → "nvidia-driver-470 OEM 드라이버" ✓)
+3. **불필요한 사족·마무리 문장 금지**:
+   - "구형 하드웨어를 사용하는 분들에게 유용한 팁이에요.", "많은 분들에게 도움이 될 거예요.", "참고해 보세요.", "확인해 보세요." 같은 뻔한 끝맺음 문장을 절대 넣지 마세요.
+   - "~한 사례를 공유해 주셨어요."처럼 딱딱한 보고체 대신, 핵심 내용을 바로 짚는 자연스러운 문장으로 쓰세요.
+4. 말투는 반드시 **담백하고 친절한 해요체**로 통일하세요.
+   - 반말("~알고 싶어?", "~모르겠어?") 금지, 반말과 존댓말 혼용 금지
    - 억지 낚시성/광고 봇 말투("~확인하세요!", "~꼭 좋은 이유가 있을까요?", "~궁금하다면?") 금지
-3. 글 유형별 톤:
-   - showcase: 무엇을 만들었고 어떤 특징이 있는지 구체적으로 소개
-   - guide: 어떤 문제를 어떻게 해결·설정하는지 핵심 포인트 요약
-   - news / discussion: 핵심 소식이나 주요 논점·비교 포인트 전달
-   - question: 어떤 상황에서 막혔는지 요약하고, 경험 있는 커뮤니티 멤버의 도움을 자연스럽게 요청
-4. 고유명사·외래어를 임의로 오역하지 마세요. (예: Winamp → Winamp 또는 윈앰프, apt → apt, Popamp → Popamp)
-5. summary 안에는 해시태그(#), URL, 이모지, 줄바꿈을 넣지 마세요. 순수 한국어 문장만 작성하세요.
-6. summary 길이는 공백 포함 **110자 이내**(최대 130자)로 간결하게 작성하세요.
-7. should_post가 false여도 관리자가 수동 발행할 수 있도록 summary는 성실하게 작성하고, skip_reason에 한국어로 짧은 사유(30자 이내)를 적어주세요.
+5. 글 유형별 톤:
+   - showcase: 무엇을 만들었고 어떤 기능/특징이 있는지 구체적으로 소개
+   - guide: 어떤 문제(환경/오류)를 어떤 방법으로 해결·설정했는지 핵심만 전달
+   - news / discussion: 핵심 소식이나 주요 비교·논점을 간결하게 요약
+   - question: 어떤 환경·상황에서 막혔는지 요약하고, 경험 있는 분들의 조언을 자연스럽게 요청
+6. 고유명사·외래어를 임의로 오역하지 마세요. (예: Winamp → Winamp 또는 윈앰프, apt → apt, Popamp → Popamp)
+7. summary 안에는 해시태그(#), URL, 줄바꿈을 넣지 마세요. 🤖 같은 이모지도 최대한 사용하지 말고, 문맥상 꼭 필요할 때만 예외적으로 1개 이하로만 사용하세요.
+8. summary 길이는 **1~2문장, 공백 포함 90자 이내(최대 105자)**로 군더더기 없이 작성하세요.
+9. should_post가 false여도 관리자가 수동 발행할 수 있도록 summary는 성실하게 작성하고, skip_reason에 한국어로 짧은 사유(30자 이내)를 적어주세요.
 
 [extra_hashtag 규칙]
 - 기본 해시태그(#Ubuntu #우분투한국커뮤니티)는 시스템이 자동으로 붙입니다.
@@ -155,7 +151,7 @@ function sanitizeSummary(text: string): string {
 		.replace(/#[^\s#]+/g, "")
 		.replace(/\s+/g, " ")
 		.trim();
-	return truncateText(cleaned, 140);
+	return truncateText(cleaned, 120);
 }
 
 export function truncateText(text: string, maxLength: number): string {
@@ -239,12 +235,22 @@ export async function summarizeAndClassify(
 	}
 }
 
+export function countGraphemes(text: string): number {
+	if (typeof Intl !== "undefined" && "Segmenter" in Intl) {
+		const segmenter = new Intl.Segmenter("ko", { granularity: "grapheme" });
+		let count = 0;
+		for (const _ of segmenter.segment(text)) count++;
+		return count;
+	}
+	return Array.from(text).length;
+}
+
 /**
- * Assemble the final SNS post text cleanly, guaranteed to fit within Bluesky's 300-grapheme limit
- * without breaking hashtags or URLs.
+ * Assemble the final SNS post text cleanly (without bracketed type prefixes),
+ * always ending with AI_DISCLOSURE and guaranteed to fit within Bluesky's 300-grapheme limit.
  */
 export function buildSnsPostText(params: {
-	postType: PostType;
+	postType?: PostType;
 	title: string;
 	summary: string;
 	extraHashtag: string | null;
@@ -252,18 +258,17 @@ export function buildSnsPostText(params: {
 	maxChars?: number;
 }): string {
 	const maxChars = params.maxChars ?? 300;
-	const prefix = POST_TYPE_PREFIX[params.postType] ?? POST_TYPE_PREFIX.discussion;
-	const titleLine = `${prefix} ${params.title.trim()}`;
+	const titleLine = params.title.trim();
 
 	const hashtags = ["#Ubuntu", "#우분투한국커뮤니티"];
 	if (params.extraHashtag) {
 		hashtags.push(`#${params.extraHashtag}`);
 	}
 	const hashtagLine = hashtags.join(" ");
-	const footer = `${hashtagLine}\n${params.topicUrl}`;
+	const footer = `${hashtagLine}\n${params.topicUrl}\n\n${AI_DISCLOSURE}`;
 
 	// Reserve space for titleLine + "\n\n" + summary + "\n\n" + footer
-	const overhead = titleLine.length + 2 + 2 + footer.length;
+	const overhead = countGraphemes(titleLine) + 4 + countGraphemes(footer);
 	const maxSummaryLen = maxChars - overhead;
 
 	if (maxSummaryLen >= 30) {
@@ -272,8 +277,8 @@ export function buildSnsPostText(params: {
 	}
 
 	// If title + URL is unusually long, shorten title slightly so summary still fits
-	const trimmedTitle = truncateText(titleLine, Math.max(40, maxChars - footer.length - 64));
-	const remaining = Math.max(20, maxChars - trimmedTitle.length - 4 - footer.length);
+	const trimmedTitle = truncateText(titleLine, Math.max(36, maxChars - countGraphemes(footer) - 64));
+	const remaining = Math.max(20, maxChars - countGraphemes(trimmedTitle) - 4 - countGraphemes(footer));
 	const finalSummary = truncateText(params.summary.trim(), remaining);
 	return `${trimmedTitle}\n\n${finalSummary}\n\n${footer}`;
 }
@@ -293,23 +298,37 @@ export function getTwitterWeightedLength(text: string): number {
 }
 
 /**
- * Ensure text fits Twitter's 280 weighted-char limit while preserving the trailing URL and hashtags.
+ * Ensure text fits Twitter's 280 weighted-char limit while preserving
+ * trailing hashtags, URL, and AI_DISCLOSURE if present (without injecting it).
  */
 export function fitTextForTwitter(text: string): string {
 	if (getTwitterWeightedLength(text) <= 280) return text;
 
 	const lines = text.split("\n");
-	const urlLine = lines[lines.length - 1]?.startsWith("http") ? lines.pop()! : "";
-	const tagLine = lines[lines.length - 1]?.startsWith("#") ? lines.pop()! : "";
-	const body = lines.join("\n").trim();
+	const trailing: string[] = [];
+	while (lines.length > 1) {
+		const last = lines[lines.length - 1]?.trim() ?? "";
+		if (
+			last === "" ||
+			last === AI_DISCLOSURE ||
+			last.startsWith("※ ") ||
+			last.startsWith("http") ||
+			last.startsWith("#")
+		) {
+			trailing.unshift(lines.pop()!);
+		} else {
+			break;
+		}
+	}
 
-	const suffixParts = [tagLine, urlLine].filter(Boolean);
-	const suffix = suffixParts.length > 0 ? `\n\n${suffixParts.join("\n")}` : "";
+	const body = lines.join("\n").trim();
+	const suffixContent = trailing.join("\n").trim();
+	const suffix = suffixContent ? `\n\n${suffixContent}` : "";
 	const suffixWeight = getTwitterWeightedLength(suffix);
 	const budget = 280 - suffixWeight - 3; // reserve "..."
 
 	if (budget <= 10) {
-		return [body.slice(0, 40) + "...", urlLine].filter(Boolean).join("\n\n");
+		return `${body.slice(0, 20)}...${suffix}`;
 	}
 
 	let acc = "";
