@@ -8,6 +8,10 @@ export interface Env {
 	JOB_QUEUE: Queue<QueueJobMessage>;
 	AI_MODEL?: string;
 	DISCOURSE_WEBHOOK_SECRET: string;
+	// X (Twitter) OAuth 2.0 (required for apps created on/after 2026-12-01)
+	TWITTER_CLIENT_ID?: string;
+	TWITTER_CLIENT_SECRET?: string;
+	// Legacy X (Twitter) OAuth 1.0a fallback
 	TWITTER_API_KEY?: string;
 	TWITTER_API_SECRET?: string;
 	TWITTER_ACCESS_TOKEN?: string;

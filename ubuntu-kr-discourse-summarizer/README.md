@@ -57,7 +57,28 @@ npx wrangler secret put DISCORD_PUBLIC_KEY
 
 > `DISCORD_BOT_TOKEN` / `DISCORD_CHANNEL_ID`가 아직 설정되지 않은 경우 기존 `DISCORD_WEBHOOK_URL`로 미리보기만 전송되며, SNS 자동 발행은 차단됩니다.
 
-### 3. 배포
+### 4. X (Twitter) OAuth 2.0 설정
+
+2026년 12월 1일 이후 생성된 X 앱은 OAuth 2.0을 사용해야 합니다.
+
+1. X Developer Portal → 앱 → **OAuth 2.0 키 → 사용자 인증 설정**:
+   - 앱 권한: `읽기 및 쓰기 (Read and write)`
+   - 앱 유형: `웹 앱, 자동화 앱 또는 봇`
+   - 콜백 URI: `https://<your-worker-domain>/oauth/x/callback`
+   - 웹사이트 URL: `https://discourse.ubuntu-kr.org`
+2. 시크릿 등록 및 배포:
+   ```bash
+   npx wrangler secret put TWITTER_CLIENT_ID
+   npx wrangler secret put TWITTER_CLIENT_SECRET
+   npm run deploy
+   ```
+3. 브라우저에서 공식 X 계정으로 로그인한 상태로 아래 주소에 접속해 1회 승인:
+   ```
+   https://<your-worker-domain>/oauth/x/start?secret=<DISCOURSE_WEBHOOK_SECRET>
+   ```
+   이후 Refresh Token이 D1(`oauth_tokens`)에 저장되어 자동으로 갱신됩니다.
+
+### 5. 배포
 
 ```bash
 npm run deploy

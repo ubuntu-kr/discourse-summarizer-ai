@@ -17,7 +17,7 @@ import {
 	fitTextForTwitter,
 	summarizeAndClassify,
 } from "./summarizer";
-import { postToTwitter } from "./twitter";
+import { hasTwitterConfig, postToTwitter } from "./twitter";
 import { postToMastodon } from "./mastodon";
 import { postToBluesky, type BlueskyLinkCard } from "./bluesky";
 import {
@@ -95,12 +95,7 @@ export async function publishToPlatforms(
 		];
 	}
 
-	const hasTwitter = Boolean(
-		env.TWITTER_API_KEY &&
-			env.TWITTER_API_SECRET &&
-			env.TWITTER_ACCESS_TOKEN &&
-			env.TWITTER_ACCESS_SECRET,
-	);
+	const hasTwitter = hasTwitterConfig(env);
 	const hasMastodon = Boolean(env.MASTODON_INSTANCE_URL && env.MASTODON_ACCESS_TOKEN);
 	const hasBluesky = Boolean(env.BLUESKY_HANDLE && env.BLUESKY_APP_PASSWORD);
 

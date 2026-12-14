@@ -3,6 +3,7 @@ import type { Env, QueueJobMessage } from "./types";
 import { handleDiscourseWebhook } from "./endpoints/discourseWebhook";
 import { handleDiscordInteraction } from "./endpoints/discordInteractions";
 import { handlePostList } from "./endpoints/postList";
+import { handleXOAuthCallback, handleXOAuthStart } from "./endpoints/xOAuth";
 import { autoPublishExpiredPendingPosts } from "./services/pipeline";
 import { handleQueueBatch } from "./services/queueConsumer";
 
@@ -13,6 +14,10 @@ app.post("/webhook/discourse/viral", handleDiscourseWebhook);
 
 // Discord Interactions endpoint (approval buttons & modals)
 app.post("/interactions/discord", handleDiscordInteraction);
+
+// X (Twitter) OAuth 2.0 one-time authorization flow
+app.get("/oauth/x/start", handleXOAuthStart);
+app.get("/oauth/x/callback", handleXOAuthCallback);
 
 // Post history API
 app.get("/api/posts/viral", handlePostList);
