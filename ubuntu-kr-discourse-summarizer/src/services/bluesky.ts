@@ -83,6 +83,58 @@ export interface BlueskyLinkCard {
 	description: string;
 }
 
+const DEFAULT_BLUESKY_THUMB_URL =
+	"https://discourse.ubuntu-kr.org/uploads/default/original/2X/9/9805dcce972dae64703f6a054a8619e01beff485.jpeg";
+const MAX_BLUESKY_BLOB_BYTES = 950_000;
+
+async function uploadDefaultThumbBlob(
+	session: BlueskySession,
+): Promise<Record<string, unknown> | null> {
+	try {
+		const imgRes = await fetch(DEFAULT_BLUESKY_THUMB_URL, {
+			signal: AbortSignal.timeout(8000),
+		});
+		if (!imgRes.ok) {
+			console.warn(`Bluesky thumb fetch failed: HTTP ${imgRes.status}`);
+			return null;
+		}
+
+		const bytes = await imgRes.arrayBuffer();
+		if (bytes.byteLength === 0 || bytes.byteLength > MAX_BLUESKY_BLOB_BYTES) {
+			console.warn(`Bluesky thumb size out of bounds: ${bytes.byteLength} bytes`);
+			return null;
+		}
+
+		const contentType =
+			imgRes.headers.get("content-type")?.split(";")[0]?.trim() || "image/jpeg";
+
+		const uploadRes = await fetch(
+			"https://bsky.social/xrpc/com.atproto.repo.uploadBlob",
+			{
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${session.accessJwt}`,
+					"Content-Type": contentType,
+				},
+				body: bytes,
+				signal: AbortSignal.timeout(10000),
+			},
+		);
+
+		if (!uploadRes.ok) {
+			const errBody = await uploadRes.text();
+			console.warn(`Bluesky uploadBlob failed: HTTP ${uploadRes.status}: ${errBody}`);
+			return null;
+		}
+
+		const data = (await uploadRes.json()) as { blob?: Record<string, unknown> };
+		return data.blob ?? null;
+	} catch (err) {
+		console.warn("Bluesky thumb upload skipped:", err);
+		return null;
+	}
+}
+
 export async function postToBluesky(
 	env: Env,
 	text: string,
@@ -102,13 +154,18 @@ export async function postToBluesky(
 			record.facets = facets;
 		}
 		if (linkCard?.uri) {
+			const thumb = await uploadDefaultThumbBlob(session);
+			const external: Record<string, unknown> = {
+				uri: linkCard.uri,
+				title: linkCard.title.slice(0, 300),
+				description: linkCard.description.slice(0, 300),
+			};
+			if (thumb) {
+				external.thumb = thumb;
+			}
 			record.embed = {
 				$type: "app.bsky.embed.external",
-				external: {
-					uri: linkCard.uri,
-					title: linkCard.title.slice(0, 300),
-					description: linkCard.description.slice(0, 300),
-				},
+				external,
 			};
 		}
 
