@@ -155,11 +155,17 @@ async function handleApprovePublishJob(
 			}
 		}
 
-		const results = await publishToPlatforms(env, job.postText, job.testMode, {
-			uri: post.topic_url,
-			title: post.topic_title,
-			description: post.summary,
-		});
+		const results = await publishToPlatforms(
+			env,
+			job.postText,
+			job.testMode,
+			{
+				uri: post.topic_url,
+				title: post.topic_title,
+				description: post.summary,
+			},
+			post.topic_id,
+		);
 
 		const errors = results
 			.filter((r) => !r.success)

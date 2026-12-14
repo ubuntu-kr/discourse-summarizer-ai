@@ -86,6 +86,7 @@ export async function publishToPlatforms(
 	postText: string,
 	testMode: boolean,
 	linkCard?: BlueskyLinkCard,
+	topicId?: number,
 ): Promise<PlatformResult[]> {
 	if (testMode) {
 		return [
@@ -101,7 +102,13 @@ export async function publishToPlatforms(
 
 	const platformPromises: Promise<PlatformResult>[] = [];
 	if (hasTwitter) platformPromises.push(postToTwitter(env, fitTextForTwitter(postText)));
-	if (hasMastodon) platformPromises.push(postToMastodon(env, postText));
+	if (hasMastodon) {
+		platformPromises.push(
+			postToMastodon(env, postText, {
+				idempotencyKey: topicId ? `ubuntu-kr-topic-${topicId}` : undefined,
+			}),
+		);
+	}
 	if (hasBluesky) platformPromises.push(postToBluesky(env, postText, linkCard));
 
 	const settled = await Promise.allSettled(platformPromises);
@@ -520,11 +527,17 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 
 			const textToPublish =
 				post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`;
-			const results = await publishToPlatforms(env, textToPublish, false, {
-				uri: post.topic_url,
-				title: post.topic_title,
-				description: post.summary,
-			});
+			const results = await publishToPlatforms(
+				env,
+				textToPublish,
+				false,
+				{
+					uri: post.topic_url,
+					title: post.topic_title,
+					description: post.summary,
+				},
+				post.topic_id,
+			);
 
 			const errors = results
 				.filter((r) => !r.success)
