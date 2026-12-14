@@ -17,10 +17,11 @@ import {
 	fitTextForTwitter,
 	summarizeAndClassify,
 } from "./summarizer";
-import { hasTwitterConfig, postToTwitter } from "./twitter";
-import { postToMastodon } from "./mastodon";
-import { postToBluesky, type BlueskyLinkCard } from "./bluesky";
+import { deleteFromTwitter, hasTwitterConfig, postToTwitter } from "./twitter";
+import { deleteFromMastodon, postToMastodon } from "./mastodon";
+import { deleteFromBluesky, postToBluesky, type BlueskyLinkCard } from "./bluesky";
 import {
+	buildGeneratingMessagePayload,
 	buildPublishedMessagePayload,
 	buildRejectedMessagePayload,
 	buildReviewMessagePayload,
@@ -81,12 +82,46 @@ export async function verifyTopicStillPublishable(
 	return { ok: true };
 }
 
+export async function deleteFromPlatforms(
+	env: Env,
+	urls: {
+		twitterUrl: string | null;
+		mastodonUrl: string | null;
+		blueskyUrl: string | null;
+	},
+	testMode: boolean,
+): Promise<PlatformResult[]> {
+	if (testMode) {
+		const mocked: PlatformResult[] = [];
+		if (urls.twitterUrl) mocked.push({ platform: "twitter", success: true });
+		if (urls.mastodonUrl) mocked.push({ platform: "mastodon", success: true });
+		if (urls.blueskyUrl) mocked.push({ platform: "bluesky", success: true });
+		return mocked;
+	}
+
+	const tasks: Promise<PlatformResult>[] = [];
+	if (urls.twitterUrl) tasks.push(deleteFromTwitter(env, urls.twitterUrl));
+	if (urls.mastodonUrl) tasks.push(deleteFromMastodon(env, urls.mastodonUrl));
+	if (urls.blueskyUrl) tasks.push(deleteFromBluesky(env, urls.blueskyUrl));
+
+	const settled = await Promise.allSettled(tasks);
+	return settled.map((r): PlatformResult =>
+		r.status === "fulfilled"
+			? r.value
+			: {
+					platform: "unknown",
+					success: false,
+					error: r.reason instanceof Error ? r.reason.message : String(r.reason),
+				},
+	);
+}
+
 export async function publishToPlatforms(
 	env: Env,
 	postText: string,
 	testMode: boolean,
 	linkCard?: BlueskyLinkCard,
-	topicId?: number,
+	idempotencyKey?: string,
 ): Promise<PlatformResult[]> {
 	if (testMode) {
 		return [
@@ -104,9 +139,7 @@ export async function publishToPlatforms(
 	if (hasTwitter) platformPromises.push(postToTwitter(env, fitTextForTwitter(postText)));
 	if (hasMastodon) {
 		platformPromises.push(
-			postToMastodon(env, postText, {
-				idempotencyKey: topicId ? `ubuntu-kr-topic-${topicId}` : undefined,
-			}),
+			postToMastodon(env, postText, { idempotencyKey }),
 		);
 	}
 	if (hasBluesky) platformPromises.push(postToBluesky(env, postText, linkCard));
@@ -207,12 +240,52 @@ export async function runPipeline(
 
 	const topicUrl = `${DISCOURSE_BASE_URL}/t/${topicSlug}/${input.topicId}`;
 
-	// Dedup check
-	const existing = await env.DB.prepare("SELECT id FROM posts WHERE topic_id = ?")
+	// Dedup check (allow retrying if a previous attempt stopped while 'generating')
+	const existing = await env.DB.prepare(
+		"SELECT id, status, discord_message_id FROM posts WHERE topic_id = ?",
+	)
 		.bind(input.topicId)
-		.first();
-	if (existing) {
+		.first<{ id: number; status: PostStatus; discord_message_id: string | null }>();
+	if (existing && existing.status !== "generating") {
 		return { success: true, message: "Already processed" };
+	}
+
+	// Immediately notify Discord (Bot mode) right after permission checks pass, before AI runs
+	let discordMessageId: string | null = existing?.discord_message_id ?? null;
+	let discordMode: "bot" | "webhook" | "none" = "none";
+
+	if (!discordMessageId && env.DISCORD_BOT_TOKEN && env.DISCORD_CHANNEL_ID) {
+		try {
+			const generatingPayload = buildGeneratingMessagePayload({
+				topicTitle,
+				topicUrl,
+				categoryName: categoryName || null,
+				testMode,
+			});
+			const sent = await sendReviewToDiscord(env, generatingPayload);
+			discordMessageId = sent.messageId;
+			discordMode = sent.mode;
+		} catch (err) {
+			console.error("Initial Discord notification failed:", err);
+		}
+	}
+
+	if (!existing) {
+		await env.DB.prepare(
+			`INSERT INTO posts (
+				topic_id, topic_title, topic_url, summary,
+				status, category_name, discord_notified, discord_message_id, updated_at
+			) VALUES (?, ?, ?, '', 'generating', ?, ?, ?, datetime('now'))`,
+		)
+			.bind(
+				input.topicId,
+				topicTitle,
+				topicUrl,
+				categoryName || null,
+				discordMessageId ? 1 : 0,
+				discordMessageId,
+			)
+			.run();
 	}
 
 	// AI classification & summarization
@@ -235,16 +308,21 @@ export async function runPipeline(
 
 	const initialStatus: PostStatus = aiResult.shouldPost ? "pending" : "skipped";
 
-	// Save draft to D1 (SNS publishing happens only after Discord approval)
+	// Update D1 row with generated draft (SNS publishing happens only after approval or 6h Cron)
 	await env.DB.prepare(
-		`INSERT INTO posts (
-			topic_id, topic_title, topic_url, summary,
-			status, post_type, skip_reason, post_text, category_name,
-			discord_notified, updated_at
-		) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, 0, datetime('now'))`,
+		`UPDATE posts
+		 SET topic_title = ?,
+		     topic_url = ?,
+		     summary = ?,
+		     status = ?,
+		     post_type = ?,
+		     skip_reason = ?,
+		     post_text = ?,
+		     category_name = ?,
+		     updated_at = datetime('now')
+		 WHERE topic_id = ?`,
 	)
 		.bind(
-			input.topicId,
 			topicTitle,
 			topicUrl,
 			aiResult.summary,
@@ -253,11 +331,12 @@ export async function runPipeline(
 			aiResult.skipReason,
 			postText,
 			categoryName || null,
+			input.topicId,
 		)
 		.run();
 
-	// Send draft to Discord for human-in-the-loop approval
-	let discordMode: "bot" | "webhook" | "none" = "none";
+	// Update the initial Discord message in-place with the generated draft & buttons,
+	// or send a new message if initial Bot notification wasn't sent.
 	try {
 		const reviewPayload = buildReviewMessagePayload({
 			topicId: input.topicId,
@@ -270,14 +349,24 @@ export async function runPipeline(
 			categoryName: categoryName || null,
 			testMode,
 		});
-		const sent = await sendReviewToDiscord(env, reviewPayload);
-		discordMode = sent.mode;
 
-		await env.DB.prepare(
-			"UPDATE posts SET discord_notified = 1, discord_message_id = ? WHERE topic_id = ?",
-		)
-			.bind(sent.messageId, input.topicId)
-			.run();
+		let updatedExisting = false;
+		if (discordMessageId) {
+			updatedExisting = await editChannelMessage(env, discordMessageId, reviewPayload);
+			if (updatedExisting) {
+				discordMode = "bot";
+			}
+		}
+
+		if (!updatedExisting) {
+			const sent = await sendReviewToDiscord(env, reviewPayload);
+			discordMode = sent.mode;
+			await env.DB.prepare(
+				"UPDATE posts SET discord_notified = 1, discord_message_id = ? WHERE topic_id = ?",
+			)
+				.bind(sent.messageId, input.topicId)
+				.run();
+		}
 	} catch (err) {
 		console.error("Discord notification failed:", err);
 	}
@@ -536,7 +625,7 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 					title: post.topic_title,
 					description: post.summary,
 				},
-				post.topic_id,
+				`ubuntu-kr-cron-${post.topic_id}-${Date.now()}`,
 			);
 
 			const errors = results
@@ -567,6 +656,7 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 				.run();
 
 			const publishedPayload = buildPublishedMessagePayload({
+				topicId: post.topic_id,
 				topicTitle: post.topic_title,
 				topicUrl: post.topic_url,
 				postText: textToPublish,

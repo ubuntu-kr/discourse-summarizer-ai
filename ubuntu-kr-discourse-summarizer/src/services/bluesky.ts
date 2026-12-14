@@ -213,3 +213,59 @@ export async function postToBluesky(
 		};
 	}
 }
+
+function extractBlueskyRkey(postUrl: string): string | null {
+	const match = postUrl.match(/\/post\/([^/?#]+)/);
+	return match?.[1] ?? null;
+}
+
+export async function deleteFromBluesky(
+	env: Env,
+	postUrl: string,
+): Promise<PlatformResult> {
+	const rkey = extractBlueskyRkey(postUrl);
+	if (!rkey) {
+		return { platform: "bluesky", success: false, error: `Bluesky rkey 추출 실패: ${postUrl}` };
+	}
+
+	if (!env.BLUESKY_HANDLE || !env.BLUESKY_APP_PASSWORD) {
+		return { platform: "bluesky", success: false, error: "삭제 불가 (env 없음)" };
+	}
+
+	try {
+		const session = await createSession(env);
+		const response = await fetch(
+			"https://bsky.social/xrpc/com.atproto.repo.deleteRecord",
+			{
+				method: "POST",
+				headers: {
+					Authorization: `Bearer ${session.accessJwt}`,
+					"Content-Type": "application/json",
+				},
+				body: JSON.stringify({
+					repo: session.did,
+					collection: "app.bsky.feed.post",
+					rkey,
+				}),
+				signal: AbortSignal.timeout(10000),
+			},
+		);
+
+		if (response.ok || response.status === 404) {
+			return { platform: "bluesky", success: true };
+		}
+
+		const body = await response.text();
+		return {
+			platform: "bluesky",
+			success: false,
+			error: `HTTP ${response.status}: ${body}`,
+		};
+	} catch (err) {
+		return {
+			platform: "bluesky",
+			success: false,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+}

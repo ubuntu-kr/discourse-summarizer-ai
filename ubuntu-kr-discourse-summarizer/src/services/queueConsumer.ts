@@ -1,5 +1,7 @@
 import type { Env, PostRecord, PostType, QueueJobMessage } from "../types";
 import {
+	buildDeletedMessagePayload,
+	buildGenerationFailedMessagePayload,
 	buildPublishedMessagePayload,
 	buildRejectedMessagePayload,
 	buildReviewMessagePayload,
@@ -8,6 +10,7 @@ import {
 	type DiscordMessagePayload,
 } from "./discord";
 import {
+	deleteFromPlatforms,
 	publishToPlatforms,
 	regenerateDraft,
 	runPipeline,
@@ -102,6 +105,7 @@ async function handleRegenerateJob(
 async function handleApprovePublishJob(
 	env: Env,
 	job: Extract<QueueJobMessage, { type: "approve_publish" }>,
+	queueMessageId: string,
 ): Promise<void> {
 	const post = await env.DB.prepare("SELECT * FROM posts WHERE topic_id = ?")
 		.bind(job.topicId)
@@ -164,7 +168,7 @@ async function handleApprovePublishJob(
 				title: post.topic_title,
 				description: post.summary,
 			},
-			post.topic_id,
+			`ubuntu-kr-pub-${post.topic_id}-${queueMessageId}`,
 		);
 
 		const errors = results
@@ -199,6 +203,7 @@ async function handleApprovePublishJob(
 			.run();
 
 		const payload = buildPublishedMessagePayload({
+			topicId: post.topic_id,
 			topicTitle: post.topic_title,
 			topicUrl: post.topic_url,
 			postText: job.postText,
@@ -249,6 +254,94 @@ async function handleApprovePublishJob(
 	}
 }
 
+async function handleDeletePublishedJob(
+	env: Env,
+	job: Extract<QueueJobMessage, { type: "delete_published" }>,
+): Promise<void> {
+	const post = await env.DB.prepare("SELECT * FROM posts WHERE topic_id = ?")
+		.bind(job.topicId)
+		.first<PostRecord>();
+
+	if (!post) {
+		console.warn(`Queue delete_published: topic #${job.topicId} not found in D1`);
+		return;
+	}
+
+	const results = await deleteFromPlatforms(
+		env,
+		{
+			twitterUrl: post.twitter_url,
+			mastodonUrl: post.mastodon_url,
+			blueskyUrl: post.bluesky_url,
+		},
+		job.testMode,
+	);
+
+	const twitterDeleted = results.find((r) => r.platform === "twitter")?.success ?? false;
+	const mastodonDeleted = results.find((r) => r.platform === "mastodon")?.success ?? false;
+	const blueskyDeleted = results.find((r) => r.platform === "bluesky")?.success ?? false;
+
+	const remainingTwitter = twitterDeleted ? null : post.twitter_url;
+	const remainingMastodon = mastodonDeleted ? null : post.mastodon_url;
+	const remainingBluesky = blueskyDeleted ? null : post.bluesky_url;
+	const hasRemainingPlatforms = Boolean(
+		remainingTwitter || remainingMastodon || remainingBluesky,
+	);
+
+	const failedDeletions = results
+		.filter((r) => !r.success)
+		.map((r) => ({ platform: r.platform, error: `delete failed: ${r.error}` }));
+
+	const nextStatus = hasRemainingPlatforms ? "published" : "deleted";
+	const reviewerNote = hasRemainingPlatforms
+		? `${job.deletedBy} (일부 삭제 실패)`
+		: job.reason
+			? `${job.deletedBy} 삭제 (${job.reason})`
+			: `${job.deletedBy} 삭제`;
+
+	await env.DB.prepare(
+		`UPDATE posts
+		 SET status = ?,
+		     twitter_url = ?,
+		     mastodon_url = ?,
+		     bluesky_url = ?,
+		     errors = ?,
+		     reviewed_by = ?,
+		     updated_at = datetime('now')
+		 WHERE topic_id = ?`,
+	)
+		.bind(
+			nextStatus,
+			remainingTwitter,
+			remainingMastodon,
+			remainingBluesky,
+			failedDeletions.length > 0 ? JSON.stringify(failedDeletions) : null,
+			reviewerNote,
+			post.topic_id,
+		)
+		.run();
+
+	const payload = buildDeletedMessagePayload({
+		topicId: post.topic_id,
+		topicTitle: post.topic_title,
+		topicUrl: post.topic_url,
+		postText: post.post_text || post.summary,
+		results,
+		deletedBy: job.deletedBy,
+		reason: job.reason,
+		hasRemainingPlatforms,
+		testMode: job.testMode,
+	});
+
+	await updateDiscordMessage(
+		env,
+		job.applicationId,
+		job.interactionToken,
+		post.discord_message_id,
+		payload,
+	);
+}
+
 export async function handleQueueBatch(
 	batch: MessageBatch<QueueJobMessage>,
 	env: Env,
@@ -266,7 +359,11 @@ export async function handleQueueBatch(
 					message.ack();
 					break;
 				case "approve_publish":
-					await handleApprovePublishJob(env, job);
+					await handleApprovePublishJob(env, job, message.id);
+					message.ack();
+					break;
+				case "delete_published":
+					await handleDeletePublishedJob(env, job);
 					message.ack();
 					break;
 				default:
@@ -278,6 +375,31 @@ export async function handleQueueBatch(
 			if (job.type === "process_topic" && message.attempts < 3) {
 				message.retry({ delaySeconds: 30 });
 			} else {
+				if (job.type === "process_topic") {
+					try {
+						const failedPost = await env.DB.prepare(
+							"SELECT * FROM posts WHERE topic_id = ? AND status = 'generating'",
+						)
+							.bind(job.input.topicId)
+							.first<PostRecord>();
+						if (failedPost?.discord_message_id) {
+							await editChannelMessage(
+								env,
+								failedPost.discord_message_id,
+								buildGenerationFailedMessagePayload({
+									topicId: failedPost.topic_id,
+									topicTitle: failedPost.topic_title,
+									topicUrl: failedPost.topic_url,
+									categoryName: failedPost.category_name,
+									errorMessage: err instanceof Error ? err.message : String(err),
+									testMode: job.testMode,
+								}),
+							);
+						}
+					} catch (notifyErr) {
+						console.error("Failed to update Discord on generation failure:", notifyErr);
+					}
+				}
 				message.ack();
 			}
 		}

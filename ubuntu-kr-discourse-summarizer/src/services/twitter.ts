@@ -309,3 +309,79 @@ export async function postToTwitter(
 		};
 	}
 }
+
+function extractTweetId(tweetUrl: string): string | null {
+	const match = tweetUrl.match(/\/status\/(\d+)/);
+	return match?.[1] ?? null;
+}
+
+async function deleteTweetWithBearer(
+	accessToken: string,
+	tweetId: string,
+): Promise<{ status: number; ok: boolean; body: string }> {
+	const response = await fetch(`${X_TWEETS_URL}/${tweetId}`, {
+		method: "DELETE",
+		headers: {
+			Authorization: `Bearer ${accessToken}`,
+		},
+		signal: AbortSignal.timeout(10000),
+	});
+	const body = await response.text();
+	return { status: response.status, ok: response.ok, body };
+}
+
+export async function deleteFromTwitter(
+	env: Env,
+	tweetUrl: string,
+): Promise<PlatformResult> {
+	const tweetId = extractTweetId(tweetUrl);
+	if (!tweetId) {
+		return { platform: "twitter", success: false, error: `트윗 ID 추출 실패: ${tweetUrl}` };
+	}
+
+	try {
+		if (hasTwitterOAuth2Config(env)) {
+			const tokenResult = await getValidOAuth2AccessToken(env, false);
+			if (tokenResult.ok === false) {
+				return { platform: "twitter", success: false, error: tokenResult.error };
+			}
+
+			let res = await deleteTweetWithBearer(tokenResult.accessToken, tweetId);
+			if (res.status === 401 && tokenResult.refreshToken) {
+				const retriedToken = await getValidOAuth2AccessToken(env, true);
+				if (retriedToken.ok === false) {
+					return { platform: "twitter", success: false, error: retriedToken.error };
+				}
+				res = await deleteTweetWithBearer(retriedToken.accessToken, tweetId);
+			}
+
+			if (res.ok || res.status === 404) {
+				return { platform: "twitter", success: true };
+			}
+			return { platform: "twitter", success: false, error: `HTTP ${res.status}: ${res.body}` };
+		}
+
+		if (hasTwitterOAuth1Config(env)) {
+			const deleteUrl = `${X_TWEETS_URL}/${tweetId}`;
+			const authorization = await buildOAuth1Header("DELETE", deleteUrl, env);
+			const res = await fetch(deleteUrl, {
+				method: "DELETE",
+				headers: { Authorization: authorization },
+				signal: AbortSignal.timeout(10000),
+			});
+			if (res.ok || res.status === 404) {
+				return { platform: "twitter", success: true };
+			}
+			const body = await res.text();
+			return { platform: "twitter", success: false, error: `HTTP ${res.status}: ${body}` };
+		}
+
+		return { platform: "twitter", success: false, error: "삭제 불가 (env 없음)" };
+	} catch (err) {
+		return {
+			platform: "twitter",
+			success: false,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+}

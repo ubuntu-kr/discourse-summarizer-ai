@@ -56,6 +56,69 @@ function quotePreview(text: string): string {
 		.join("\n");
 }
 
+export function buildGeneratingMessagePayload(params: {
+	topicTitle: string;
+	topicUrl: string;
+	categoryName?: string | null;
+	testMode?: boolean;
+}): DiscordMessagePayload {
+	const testPrefix = params.testMode ? "[TEST] " : "";
+	return {
+		embeds: [
+			{
+				title: `${testPrefix}⏳ [새 포럼 글 · AI 초안 작성 중] ${params.topicTitle}`,
+				description: `새 공개 게시글이 등록되어 AI가 본문을 분석하고 SNS 초안을 작성 중입니다...\n\n🔗 ${params.topicUrl}`,
+				url: params.topicUrl,
+				color: 0x3b82f6,
+				fields: [
+					{ name: "카테고리", value: params.categoryName || "-", inline: true },
+					{ name: "상태", value: "AI 요약 생성 중", inline: true },
+				],
+				footer: { text: "Ubuntu Korea Community · 초안이 완성되면 이 메시지가 자동으로 업데이트됩니다" },
+				timestamp: new Date().toISOString(),
+			},
+		],
+		components: [],
+	};
+}
+
+export function buildGenerationFailedMessagePayload(params: {
+	topicId: number;
+	topicTitle: string;
+	topicUrl: string;
+	categoryName?: string | null;
+	errorMessage: string;
+	testMode?: boolean;
+}): DiscordMessagePayload {
+	const testPrefix = params.testMode ? "[TEST] " : "";
+	return {
+		embeds: [
+			{
+				title: `${testPrefix}⚠️ [AI 초안 생성 실패] ${params.topicTitle}`,
+				description: `AI 초안 작성 중 오류가 발생했습니다.\n\`${params.errorMessage.slice(0, 300)}\``,
+				url: params.topicUrl,
+				color: 0xe67e22,
+				fields: [{ name: "카테고리", value: params.categoryName || "-", inline: true }],
+				footer: { text: "Ubuntu Korea Community · 아래 버튼으로 다시 생성할 수 있습니다" },
+				timestamp: new Date().toISOString(),
+			},
+		],
+		components: [
+			{
+				type: 1,
+				components: [
+					{
+						type: 2,
+						style: 2,
+						label: "🔄 다시 생성",
+						custom_id: makeCustomId("regenerate", params.topicId, params.testMode),
+					},
+				],
+			},
+		],
+	};
+}
+
 export function buildReviewMessagePayload(params: ReviewMessageParams): DiscordMessagePayload {
 	const testPrefix = params.testMode ? "[TEST] " : "";
 	const isSkip = !params.shouldPost;
@@ -145,6 +208,7 @@ export function buildReviewMessagePayload(params: ReviewMessageParams): DiscordM
 }
 
 export function buildPublishedMessagePayload(params: {
+	topicId: number;
 	topicTitle: string;
 	topicUrl: string;
 	postText: string;
@@ -152,9 +216,12 @@ export function buildPublishedMessagePayload(params: {
 	results: PlatformResult[];
 	reviewedBy: string;
 	testMode?: boolean;
+	disabled?: boolean;
+	statusNote?: string;
 }): DiscordMessagePayload {
 	const testPrefix = params.testMode ? "[TEST] " : "";
 	const attempted = params.results.filter((r) => !r.error?.includes("env 없음"));
+	const anySucceeded = params.results.some((r) => r.success);
 	const allSucceeded = attempted.length > 0 && attempted.every((r) => r.success);
 	const color = allSucceeded ? 0x2ecc71 : 0xe67e22;
 
@@ -175,19 +242,116 @@ export function buildPublishedMessagePayload(params: {
 		inline: true,
 	});
 
+	const descriptionParts = [quotePreview(params.postText)];
+	if (params.statusNote) {
+		descriptionParts.push(`*${params.statusNote}*`);
+	}
+
+	const components: DiscordActionRow[] = anySucceeded
+		? [
+				{
+					type: 1,
+					components: [
+						{
+							type: 2,
+							style: 4,
+							label: "🗑️ SNS 게시물 삭제",
+							custom_id: makeCustomId("delete_prompt", params.topicId, params.testMode),
+							disabled: params.disabled,
+						},
+					],
+				},
+			]
+		: [];
+
 	return {
 		embeds: [
 			{
 				title: `${testPrefix}${allSucceeded ? "✅ [SNS 발행 완료]" : "⚠️ [SNS 발행 결과]"} ${params.topicTitle}`,
-				description: quotePreview(params.postText),
+				description: descriptionParts.join("\n\n"),
 				url: params.topicUrl,
 				color,
 				fields,
-				footer: { text: "Ubuntu Korea Community" },
+				footer: { text: "Ubuntu Korea Community · 삭제 버튼은 SNS 게시물만 삭제합니다" },
 				timestamp: new Date().toISOString(),
 			},
 		],
-		components: [],
+		components,
+	};
+}
+
+export function buildDeletedMessagePayload(params: {
+	topicId: number;
+	topicTitle: string;
+	topicUrl: string;
+	postText: string;
+	results: PlatformResult[];
+	deletedBy: string;
+	reason?: string;
+	hasRemainingPlatforms: boolean;
+	testMode?: boolean;
+}): DiscordMessagePayload {
+	const testPrefix = params.testMode ? "[TEST] " : "";
+	const allDeleted = !params.hasRemainingPlatforms;
+
+	const fields = params.results.map((r) => ({
+		name: r.platform.charAt(0).toUpperCase() + r.platform.slice(1),
+		value: r.success ? "삭제 완료" : `삭제 실패: ${r.error}`,
+		inline: true,
+	}));
+	fields.push({
+		name: "처리자",
+		value: params.deletedBy,
+		inline: true,
+	});
+
+	const descriptionParts: string[] = [];
+	if (params.reason) {
+		descriptionParts.push(`**삭제 사유:** ${params.reason}`);
+	}
+	descriptionParts.push(quotePreview(params.postText));
+
+	const components: DiscordActionRow[] = params.hasRemainingPlatforms
+		? [
+				{
+					type: 1,
+					components: [
+						{
+							type: 2,
+							style: 4,
+							label: "🗑️ 남은 SNS 게시물 다시 삭제",
+							custom_id: makeCustomId("delete_prompt", params.topicId, params.testMode),
+						},
+					],
+				},
+			]
+		: [
+				{
+					type: 1,
+					components: [
+						{
+							type: 2,
+							style: 2,
+							label: "↩️ 다시 검토 / 재발행",
+							custom_id: makeCustomId("reopen", params.topicId, params.testMode),
+						},
+					],
+				},
+			];
+
+	return {
+		embeds: [
+			{
+				title: `${testPrefix}${allDeleted ? "🗑️ [SNS 게시물 삭제 완료]" : "⚠️ [SNS 일부 삭제 실패]"} ${params.topicTitle}`,
+				description: descriptionParts.join("\n\n"),
+				url: params.topicUrl,
+				color: allDeleted ? 0x64748b : 0xe67e22,
+				fields,
+				footer: { text: "Ubuntu Korea Community · Discourse 원글은 영향받지 않습니다" },
+				timestamp: new Date().toISOString(),
+			},
+		],
+		components,
 	};
 }
 

@@ -1,6 +1,7 @@
 import type { Context } from "hono";
 import type { Env, PostRecord, PostType } from "../types";
 import {
+	buildPublishedMessagePayload,
 	buildRejectedMessagePayload,
 	buildReviewMessagePayload,
 } from "../services/discord";
@@ -315,6 +316,41 @@ export async function handleDiscordInteraction(
 			return c.json({ type: 7, data: payload });
 		}
 
+		if (action === "delete_prompt") {
+			const hasAnyPublishedUrl = Boolean(
+				post.twitter_url || post.mastodon_url || post.bluesky_url,
+			);
+			if (!hasAnyPublishedUrl) {
+				return ephemeralReply("삭제할 SNS 게시물이 남아 있지 않습니다.");
+			}
+
+			return c.json({
+				type: 9, // MODAL
+				data: {
+					custom_id: testMode
+						? `delete_submit:${topicId}:test`
+						: `delete_submit:${topicId}`,
+					title: "SNS 게시물 삭제 확인",
+					components: [
+						{
+							type: 1,
+							components: [
+								{
+									type: 4, // TEXT_INPUT
+									custom_id: "delete_reason",
+									label: "삭제 사유 (선택 · Discourse 원글은 삭제되지 않음)",
+									style: 2, // PARAGRAPH
+									placeholder: "예: 원글 삭제됨 / 내용 수정 필요 (비워두고 제출해도 삭제됩니다)",
+									required: false,
+									max_length: 200,
+								},
+							],
+						},
+					],
+				},
+			});
+		}
+
 		if (action === "reopen") {
 			if (post.status === "published") {
 				return ephemeralReply("이미 SNS에 발행된 게시글입니다.");
@@ -324,6 +360,8 @@ export async function handleDiscordInteraction(
 				`UPDATE posts
 				 SET status = 'pending',
 				     reviewed_by = NULL,
+				     published_at = NULL,
+				     errors = NULL,
 				     updated_at = datetime('now')
 				 WHERE topic_id = ?`,
 			)
@@ -340,7 +378,7 @@ export async function handleDiscordInteraction(
 				postText: post.post_text || `${post.topic_title}\n\n${post.summary}\n\n${post.topic_url}`,
 				categoryName: post.category_name,
 				testMode,
-				statusNote: `↩️ ${reviewer}님이 검토 상태로 되돌렸습니다.`,
+				statusNote: `↩️ ${reviewer}님이 재검토/재발행 상태로 되돌렸습니다.`,
 			});
 
 			return c.json({ type: 7, data: payload });
@@ -386,6 +424,60 @@ export async function handleDiscordInteraction(
 			statusNote: customPrompt
 				? `🔄 ${reviewer}님의 추가 프롬프트로 AI가 다시 작성 중입니다...`
 				: `🔄 ${reviewer}님 요청으로 AI가 초안을 다시 작성 중입니다...`,
+		});
+
+		return c.json({ type: 7, data: loadingPayload });
+	}
+
+	if (interaction.type === 5 && action === "delete_submit") {
+		const hasAnyPublishedUrl = Boolean(
+			post.twitter_url || post.mastodon_url || post.bluesky_url,
+		);
+		if (!hasAnyPublishedUrl) {
+			return ephemeralReply("이미 삭제되었거나 발행된 SNS 게시물이 없습니다.");
+		}
+
+		const reason =
+			interaction.data?.components?.[0]?.components?.[0]?.value?.trim() || undefined;
+
+		try {
+			await env.JOB_QUEUE.send({
+				type: "delete_published",
+				topicId: post.topic_id,
+				reason,
+				deletedBy: reviewer,
+				applicationId: appId,
+				interactionToken: interaction.token,
+				testMode,
+			});
+		} catch (err) {
+			console.error("Failed to enqueue delete_published:", err);
+			return ephemeralReply("삭제 작업 큐 등록에 실패했습니다. 잠시 후 다시 시도해 주세요.");
+		}
+
+		const currentResults = [
+			post.twitter_url
+				? { platform: "twitter", success: true, url: post.twitter_url }
+				: { platform: "twitter", success: false, error: "미발행" },
+			post.mastodon_url
+				? { platform: "mastodon", success: true, url: post.mastodon_url }
+				: { platform: "mastodon", success: false, error: "미발행" },
+			post.bluesky_url
+				? { platform: "bluesky", success: true, url: post.bluesky_url }
+				: { platform: "bluesky", success: false, error: "미발행" },
+		];
+
+		const loadingPayload = buildPublishedMessagePayload({
+			topicId: post.topic_id,
+			topicTitle: post.topic_title,
+			topicUrl: post.topic_url,
+			postText: post.post_text || post.summary,
+			postType: (post.post_type ?? "discussion") as PostType,
+			results: currentResults,
+			reviewedBy: post.reviewed_by || reviewer,
+			testMode,
+			disabled: true,
+			statusNote: `⏳ ${reviewer}님 요청으로 SNS 게시물을 삭제 중입니다...`,
 		});
 
 		return c.json({ type: 7, data: loadingPayload });

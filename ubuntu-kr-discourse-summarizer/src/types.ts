@@ -63,10 +63,12 @@ export type PostType =
 	| "skip";
 
 export type PostStatus =
+	| "generating"
 	| "pending"
 	| "skipped"
 	| "published"
-	| "rejected";
+	| "rejected"
+	| "deleted";
 
 export interface PipelineInput {
 	topicId: number;
@@ -101,6 +103,15 @@ export type QueueJobMessage =
 			topicId: number;
 			postText: string;
 			reviewedBy: string;
+			applicationId: string;
+			interactionToken: string;
+			testMode: boolean;
+	  }
+	| {
+			type: "delete_published";
+			topicId: number;
+			reason?: string;
+			deletedBy: string;
 			applicationId: string;
 			interactionToken: string;
 			testMode: boolean;
@@ -142,7 +153,7 @@ export const PostSchema = z.object({
 	topic_title: z.string(),
 	topic_url: z.string(),
 	summary: z.string(),
-	status: z.enum(["pending", "skipped", "published", "rejected"]),
+	status: z.enum(["generating", "pending", "skipped", "published", "rejected", "deleted"]),
 	post_type: z.enum(["showcase", "guide", "news", "discussion", "question", "skip"]).nullable(),
 	skip_reason: z.string().nullable(),
 	post_text: z.string().nullable(),

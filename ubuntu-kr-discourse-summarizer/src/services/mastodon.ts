@@ -133,3 +133,53 @@ export async function postToMastodon(
 		};
 	}
 }
+
+function extractMastodonStatusId(statusUrl: string): string | null {
+	const match = statusUrl.match(/\/(\d+)(?:\/)?(?:\?.*)?$/);
+	return match?.[1] ?? null;
+}
+
+export async function deleteFromMastodon(
+	env: Env,
+	statusUrl: string,
+): Promise<PlatformResult> {
+	const statusId = extractMastodonStatusId(statusUrl);
+	if (!statusId) {
+		return { platform: "mastodon", success: false, error: `상태 ID 추출 실패: ${statusUrl}` };
+	}
+
+	try {
+		const baseUrl = normalizeInstanceUrl(env.MASTODON_INSTANCE_URL || "");
+		const accessToken = normalizeAccessToken(env.MASTODON_ACCESS_TOKEN || "");
+		if (!baseUrl || !accessToken) {
+			return { platform: "mastodon", success: false, error: "삭제 불가 (env 없음)" };
+		}
+
+		const response = await fetch(`${baseUrl}/api/v1/statuses/${statusId}`, {
+			method: "DELETE",
+			headers: {
+				Authorization: `Bearer ${accessToken}`,
+				Accept: "application/json",
+				"User-Agent": "ubuntu-kr-discourse-summarizer/1.0 (+https://discourse.ubuntu-kr.org)",
+			},
+			signal: AbortSignal.timeout(10000),
+		});
+
+		if (response.ok || response.status === 404) {
+			return { platform: "mastodon", success: true };
+		}
+
+		const body = await response.text();
+		return {
+			platform: "mastodon",
+			success: false,
+			error: formatMastodonError(response.status, body),
+		};
+	} catch (err) {
+		return {
+			platform: "mastodon",
+			success: false,
+			error: err instanceof Error ? err.message : String(err),
+		};
+	}
+}
