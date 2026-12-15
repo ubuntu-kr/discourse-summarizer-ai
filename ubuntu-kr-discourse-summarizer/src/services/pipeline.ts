@@ -492,61 +492,21 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 	checked: number;
 	published: number;
 	cancelled: number;
-	recovered: number;
 }> {
-	// First, recover any posts stuck in 'published' without published_at (crashed mid-publish >10m ago)
-	const stuckRows = await env.DB.prepare(
-		`SELECT * FROM posts
-		 WHERE status = 'published'
-		   AND published_at IS NULL
-		   AND COALESCE(updated_at, created_at) <= datetime('now', '-10 minutes')
-		 LIMIT 20`,
-	).all<PostRecord>();
-
-	let recovered = 0;
-	for (const stuck of stuckRows.results ?? []) {
-		try {
-			const res = await env.DB.prepare(
-				`UPDATE posts
-				 SET status = 'pending',
-				     reviewed_by = NULL,
-				     updated_at = datetime('now')
-				 WHERE topic_id = ? AND status = 'published' AND published_at IS NULL`,
-			)
-				.bind(stuck.topic_id)
-				.run();
-
-			if ((res.meta?.changes ?? 0) === 1) {
-				recovered++;
-				if (stuck.discord_message_id) {
-					const postText =
-						stuck.post_text || `${stuck.topic_title}\n\n${stuck.summary}\n\n${stuck.topic_url}`;
-					await editChannelMessage(
-						env,
-						stuck.discord_message_id,
-						buildReviewMessagePayload({
-							topicId: stuck.topic_id,
-							topicTitle: stuck.topic_title,
-							topicUrl: stuck.topic_url,
-							postType: (stuck.post_type ?? "discussion") as PostType,
-							shouldPost: true,
-							skipReason: null,
-							postText,
-							categoryName: stuck.category_name,
-							disabled: false,
-							statusNote: "🛠️ 이전 발행 처리가 중단되어 검토 상태로 자동 복구했습니다.",
-						}),
-					);
-				}
-			}
-		} catch (err) {
-			console.error(`Failed to recover stuck post #${stuck.topic_id}:`, err);
-		}
-	}
-
+	// Strict guardrails:
+	// - Only genuine pending drafts created within the last 48 hours
+	// - Must have post_text (excludes legacy pre-approval D1 rows)
+	// - Must not have any existing published_at or SNS URLs
+	// - Must have had no review activity for 6+ hours
 	const rows = await env.DB.prepare(
 		`SELECT * FROM posts
 		 WHERE status = 'pending'
+		   AND published_at IS NULL
+		   AND twitter_url IS NULL
+		   AND mastodon_url IS NULL
+		   AND bluesky_url IS NULL
+		   AND post_text IS NOT NULL
+		   AND created_at >= datetime('now', '-48 hours')
 		   AND COALESCE(updated_at, created_at) <= datetime('now', '-6 hours')
 		 ORDER BY COALESCE(updated_at, created_at) ASC
 		 LIMIT 20`,
@@ -680,7 +640,7 @@ export async function autoPublishExpiredPendingPosts(env: Env): Promise<{
 	}
 
 	console.log(
-		`Cron auto-publish complete: checked=${pendingPosts.length}, published=${published}, cancelled=${cancelled}, recovered=${recovered}`,
+		`Cron auto-publish complete: checked=${pendingPosts.length}, published=${published}, cancelled=${cancelled}`,
 	);
-	return { checked: pendingPosts.length, published, cancelled, recovered };
+	return { checked: pendingPosts.length, published, cancelled };
 }
